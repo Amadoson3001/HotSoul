@@ -1,0 +1,30 @@
+# Network design
+
+| Source | Responsibility |
+| --- | --- |
+| `src/main.rs`, `src/dashboard.slint` | Slint window, UI checks and PC adapter counters |
+| `src/network.rs`, `src/adapter.rs` | Windows worker, source selection, policy and diagnostics |
+| `src/direct.rs` | Wi-Fi Direct publisher and optional Windows ICS configuration |
+| `src/port.rs`, `src/dhcp.rs` | Npcap private Ethernet port and router worker lifetime |
+| `src/lease.rs`, `src/gateway.rs` | DHCP lease allocation, ARP, socket NAT and client policies |
+| `src/rules.rs` | Windows Filtering Platform and Traffic Control rules for Windows mode |
+| `src/nat.rs`, `src/lib.rs` | Standalone mapping model and offline self-check |
+
+## Rust router
+
+The Wi-Fi Direct publisher creates a private interface. HotSoul opens that interface in non-promiscuous mode using the system Npcap installation. The Rust gateway answers DHCP and ARP and associates each lease with a client MAC address. An overlapping local subnet or competing DHCP listener prevents startup.
+
+TCP uses smoltcp on the client side and a separate outbound stream. UDP uses connected sockets per flow. The router binds outbound sockets to the selected Windows IPv4 interface and address. Windows routing and VPN policy affect reachability. The current limits are 256 TCP flows and 512 UDP flows.
+
+Device entries represent leases and can remain after disconnection. The combined upload and download limit drops excess packets. IPv4 blocking affects forwarded traffic and does not prevent Wi-Fi association. The dashboard graph shows PC traffic. Treat clients as trusted because they may reach networks available through the selected upstream.
+
+No IPv6 routing, ICMP relay, fragmentation, inbound port forwarding or bridging is implemented. The independent router still uses Windows APIs for the radio and saved hotspot configuration.
+
+## Verification
+
+- `--core-check` exercises the offline lease and mapping model.
+- `cargo test --locked` includes simulated client Ethernet frames and real loopback sockets.
+- `--check` tests the dashboard with sample data. `--probe` inspects Windows configuration.
+- `--share-test`, `--start-check`, `--client-check` and `--cycle` can change live networking. Use only on an authorized test system. They are excluded from CI.
+
+For hardware acceptance, verify an actual lease, DNS resolution, HTTPS with cellular data disabled, VPN exit, blocking and unblocking, sustained transfer rate and session cleanup. Successful startup alone establishes none of those results.

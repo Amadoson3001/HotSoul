@@ -1,0 +1,16 @@
+name: Windows
+on: [push, pull_request]
+permissions:
+  contents: read
+jobs:
+  native:
+    runs-on: windows-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Build native desktop app
+        run: cargo build --locked
+      - name: Run unit and loopback tests
+        run: cargo test --locked
