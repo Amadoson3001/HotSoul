@@ -1,0 +1,32 @@
+# Rust and project-local toolchains
+/target/
+/.tools/
+/dist/
+/.local/
+*.pdb
+*.exe
+*.dll
+*.sys
+
+# Local diagnostics, screenshots, installers and runtime state
+/*.png
+*.log
+*.etl
+*.pcap
+*.pcapng
+*.dmp
+/service-test.txt
+/test-sharedaccess.ps1
+*.leases
+*.local.json
+.env
+.env.*
+
+# Editors and OS
+/.idea/
+/.vscode/
+*.swp
+*~
+.DS_Store
+Thumbs.db
+Desktop.ini
