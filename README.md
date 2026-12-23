@@ -4,6 +4,8 @@ A compact Windows hotspot controller built with Rust and Slint. The native dashb
 
 ![HotSoul dashboard with sample data and Rust router settings](docs/dashboard.png)
 
+**Development branch** — Tray behavior and the SharedAccess pause prompt still need hardware verification. The new build script outputs `dist/HotSoul.exe`. Use `main` for the previous prototype.
+
 ## Project status
 
 The `main` branch contains the 0.5.1 prototype. The `feature/tray-dhcp` branch contains work in progress on background operation and DHCP conflict handling.
@@ -21,7 +23,7 @@ Use Windows, a current stable Rust toolchain with Cargo and the matching C++ bui
 
 ```powershell
 .\build.ps1
-.\HotSoul-0.5.1.exe
+.\dist\HotSoul.exe
 ```
 
 Alternatively, run `cargo build --locked` and launch `target/debug/HotSoul.exe`. Only launch one copy. Build and run automated checks without administrator privileges.

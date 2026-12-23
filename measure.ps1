@@ -1,13 +1,13 @@
 $ErrorActionPreference='Stop'
 Set-Location $PSScriptRoot
 $watch=[Diagnostics.Stopwatch]::StartNew()
-$app=Start-Process -FilePath "$PWD\HotSoul-0.5.1.exe" -ArgumentList '--check' -WindowStyle Hidden -PassThru
+$app=Start-Process -FilePath "$PWD\dist\HotSoul.exe" -ArgumentList '--check' -WindowStyle Hidden -PassThru
 if (!$app.WaitForInputIdle(12000)) { throw 'No idle signal' }
 $startup=$watch.ElapsedMilliseconds
 if (!$app.WaitForExit(15000) -or $app.ExitCode -ne 0) { throw "Check failed $($app.ExitCode)" }
 "Launch to input idle: $startup ms"
 Get-Content check.log
-$app=Start-Process -FilePath "$PWD\HotSoul-0.5.1.exe" -PassThru -WindowStyle Hidden
+$app=Start-Process -FilePath "$PWD\dist\HotSoul.exe" -PassThru -WindowStyle Hidden
 try {
     Start-Sleep -Seconds 2
     $app.Refresh()

@@ -4,6 +4,8 @@
 #[cfg(windows)] mod adapter;
 #[cfg(windows)] mod dhcp;
 #[cfg(windows)] mod port;
+#[cfg(windows)] mod shared_access;
+#[cfg(windows)] mod tray;
 #[cfg(windows)] mod verify;
 #[cfg(windows)] mod rules;
 use slint::{ComponentHandle, Timer, TimerMode, LogicalSize, Image, SharedPixelBuffer, Rgba8Pixel};
@@ -96,7 +98,18 @@ fn main() -> Result<(), slint::PlatformError> {
         else { "".into() }
     });
     ui.on_minimize(move || weak.unwrap().window().set_minimized(true));
-    ui.on_exit(|| {let _ = slint::quit_event_loop();});
+    #[cfg(windows)] let tray=tray::Tray::new(&ui);
+    #[cfg(windows)] let has_tray=tray.is_some();
+    #[cfg(not(windows))] let has_tray=false;
+    let close=move |ui:&Dashboard|{
+        if (ui.get_direct() && ui.get_sharing()) || ui.get_busy(){
+            if !has_tray || ui.hide().is_err(){ui.window().set_minimized(true);}
+        }else{let _=slint::quit_event_loop();}
+    };
+    let weak=ui.as_weak();
+    ui.on_exit(move||close(&weak.unwrap()));
+    let weak=ui.as_weak();
+    ui.window().on_close_requested(move||{close(&weak.unwrap());slint::CloseRequestResponse::KeepWindowShown});
     let weak = ui.as_weak();
     ui.on_drag(move |dx,dy| {
         let u=weak.unwrap();
@@ -110,6 +123,20 @@ fn main() -> Result<(), slint::PlatformError> {
     let checking=std::env::args().any(|arg|arg=="--check");
     #[cfg(windows)]
     let worker=(!checking).then(||network::bind(&ui));
+    if checking && std::env::args().any(|s|s=="--tray-check"){
+        #[cfg(windows)] {
+            ui.set_direct(true);ui.set_sharing(true);ui.show()?;
+            let weak=ui.as_weak();
+            let test=tray.as_ref().expect("Tray unavailable");
+            ui.invoke_exit();assert!(!ui.window().is_visible());
+            test.test_restore();
+            slint::Timer::single_shot(Duration::from_millis(600),move||{
+                let u=weak.unwrap();assert!(u.window().is_visible()&&u.get_sharing());
+                u.set_sharing(false);u.invoke_exit();
+            });
+            return slint::run_event_loop_until_quit()
+        }
+    }
     if checking {
         ui.set_admin(true);
         ui.set_sources(slint::ModelRc::from(&[slint::SharedString::from("Automatic"),"Ethernet".into(),"CloudflareWARP".into()][..]));ui.set_ready(true);ui.set_ssid("Test network".into());ui.set_password("test-only".into());ui.set_note("UI check".into());
@@ -134,7 +161,7 @@ fn main() -> Result<(), slint::PlatformError> {
     let weak=ui.as_weak();
     timer.start(TimerMode::Repeated,Duration::from_secs(1),move || {
         let Some(u)=weak.upgrade() else {return};
-        if u.window().is_minimized() {return}
+        if !u.window().is_visible() || u.window().is_minimized() {return}
         let now=counters();
         let elapsed=time.elapsed().as_secs_f32();
         time=Instant::now();
@@ -200,7 +227,7 @@ fn main() -> Result<(), slint::PlatformError> {
             snapshot(&weak.unwrap(),"compact.png"); let _=slint::quit_event_loop();
         });
     }
-    let result=slint::run_event_loop();
+    let result=slint::run_event_loop_until_quit();
     #[cfg(windows)] if let Some((tx,thread))=worker {let _=tx.send(network::Command::Quit);let _=thread.join();}
     result
 }

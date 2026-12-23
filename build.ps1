@@ -5,9 +5,10 @@ if (Test-Path ".tools/cargo/bin/cargo.exe") {
     $env:RUSTUP_HOME="$PWD\.tools\rustup"
     $env:PATH="$env:CARGO_HOME\bin;$env:PATH"
 }
-cargo build --locked -j 3
+New-Item -ItemType Directory -Path dist -Force | Out-Null
+cargo build --locked -j 2
 if ($LASTEXITCODE) { exit $LASTEXITCODE }
 if (Get-Command strip.exe -ErrorAction SilentlyContinue) {
-    strip.exe -o HotSoul-0.5.1.exe target/debug/HotSoul.exe
+    strip.exe -o dist/HotSoul.exe target/debug/HotSoul.exe
     if ($LASTEXITCODE) { exit $LASTEXITCODE }
-} else { Copy-Item target/debug/HotSoul.exe HotSoul-0.5.1.exe }
+} else { Copy-Item target/debug/HotSoul.exe dist/HotSoul.exe }

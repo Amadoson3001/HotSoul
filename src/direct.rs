@@ -44,6 +44,7 @@ fn direct_adapter()->Option<(GUID,u32)> {
 
 pub struct Direct {
     publisher:Publisher,
+    pause:Option<crate::shared_access::Pause>,
     public:Option<INetSharingConfiguration>,
     private:Option<INetSharingConfiguration>,
     pub source:String,
@@ -94,7 +95,7 @@ impl Direct {
         let cred=PasswordCredential::new()?;
         cred.SetPassword(password)?;
         legacy.SetPassphrase(&cred)?;
-        let mut ap=Self{publisher,public:None,private:None,source:String::new(),server:None,restore:None,owns_public:false,owns_private:false,index:0};
+        let mut ap=Self{publisher,pause:None,public:None,private:None,source:String::new(),server:None,restore:None,owns_public:false,owns_private:false,index:0};
         ap.publisher.Start()?;
         for _ in 0..40 {
             sleep(Duration::from_millis(200));
@@ -105,6 +106,7 @@ impl Direct {
                 sleep(Duration::from_millis(600));
                 if let Some(pool)=pool{
                     sleep(Duration::from_secs(2));
+                    ap.pause=crate::shared_access::Pause::offer(index)?;
                     let (server,name)=crate::dhcp::Server::start(index,id,source,pool)?;
                     ap.source=name;ap.server=Some(server);
                 }else{ap.share(source,id,explicit)?;}
