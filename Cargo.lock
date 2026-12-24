@@ -4,7 +4,7 @@ version = 4
 
 [[package]]
 name = "HotSoul"
-version = "0.6.1"
+version = "0.6.7"
 dependencies = [
  "libloading",
  "png",

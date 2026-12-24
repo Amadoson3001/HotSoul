@@ -119,8 +119,12 @@ export component Dashboard inherits Window {
     private property<bool> unavailable: !root.sharing && (root.custom ? !root.npcap : root.restricted);
     in property<bool> sharing;
     in property<bool> direct;
+    in property<string> radio;
     in property<bool> ready;
     in property<bool> busy;
+    private property<int> elapsed: 0;
+    changed busy => { root.elapsed = 0; }
+    Timer { running: root.busy; interval: 1s; triggered => { root.elapsed += 1; } }
     in-out property<string> note: "Reading Windows hotspot…";
     in property<[Client]> clients;
     in-out property<string> selected: "";
@@ -128,15 +132,23 @@ export component Dashboard inherits Window {
     callback power(bool);
     in property<bool> admin;
     callback elevate();
-    callback save(string,string,int);
+    callback save(string,string,int,bool,bool);
+    in property<bool> keep-band;
+    in property<bool> held;
+    private property<bool> edit-keep;
+    private property<bool> can-keep: !root.edit-mobile && (root.edit-band == 1 || root.edit-band == 2);
+    in property<bool> mobile;
+    private property<bool> edit-mobile;
+    in property<bool> restoring;
     callback policy(string,string,int);
     in property<string> ssid: "HotSoul";
     in property<string> password;
     in property<int> band;
+    in property<int> target-band;
     
     property<int> edit-band;
     property<string> error;
-    property<[string]> bands: ["Auto", "2.4 GHz", "5 GHz"];
+    property<[string]> bands: ["Auto", "2.4 GHz", "5 GHz", "Compat"];
     property<float> progress: page == 0 ? 0 : 1;
     animate progress { duration: root.motion ? 240ms : 0ms; easing: cubic-bezier(0.22,0.75,0.24,1); }
     changed progress => { root.resize(round(340 + 360 * root.progress)); }
@@ -146,7 +158,7 @@ export component Dashboard inherits Window {
         if next == 2 && !ready { return; }
         if next == 2 {
             name.value = ssid; pass.value = password;
-            edit-band = band;  error = "";
+            edit-keep = keep-band; edit-mobile = sharing ? !direct : mobile; edit-band = target-band;  error = "";
         }
         if next != 0 { content = next; }
         page = next;
@@ -155,7 +167,7 @@ export component Dashboard inherits Window {
         x: 0px; y: 0px; width: parent.width; height: 44px;
         Image { source: @image-url("wifi.svg"); width: 23px; height: 23px; x: 18px; }
         Label { x: 49px; text: "HotSoul"; font-weight: 600; font-size: 16px; }
-        Hint { x: 123px; text: root.busy ? "Working…" : root.sharing && root.direct ? "Close to tray" : root.admin ? "Admin" : "Windows"; font-size: 12px; }
+        Hint { x: 123px; text: root.busy ? (root.elapsed == 0 ? "Working…" : "Working · " + root.elapsed + " s") : root.sharing ? "Close to tray" : root.admin ? "Admin" : "Windows"; font-size: 12px; }
         TouchArea {
             x: 0px; width: parent.width - 88px;
             moved => { if self.pressed { root.drag((self.mouse-x - self.pressed-x)/1px,(self.mouse-y - self.pressed-y)/1px); } }
@@ -167,9 +179,9 @@ export component Dashboard inherits Window {
     Rectangle {
         x: 0px; y: 44px; width: 340px; height: 444px;
         Label { x: 20px; y: 27px; width: 220px; text: root.ssid; font-size: 25px; font-weight: 650; }
-        Toggle { x: 276px; y: 34px; on: root.sharing; controlled: true; opacity: root.unavailable ? 0.55 : 1; requested => { if root.unavailable {root.open(3);} else if !root.admin && !root.sharing {root.open(3); root.note = "Run as administrator to start sharing.";} else if root.ready && !root.busy {root.power(!root.sharing);} } speed: root.motion ? 170ms : 0ms; }
-        Hint { x: 21px; y: 64px; width: 303px; text: (root.sharing ? "Active" : "Off") + (root.direct || !root.sharing ? "   ·   Wi-Fi Direct   /   Auto" : "   ·   Mobile Hotspot   /   " + root.bands[root.band]); }
-        Hint { x: 21px; y: 85px; width: 302px; font-size: 12px; color: #b1cde1; text: root.unavailable ? (root.custom ? "Rust router requires Npcap" : "Windows ICS restricted by policy") : root.direct && root.note == "Sharing enabled" ? root.live-source + "   ·   " + root.info : root.note; }
+        Toggle { x: 276px; y: 34px; on: root.sharing; controlled: true; opacity: root.unavailable || root.busy || !root.ready ? 0.55 : 1; animate opacity { duration: 120ms; } requested => { if root.unavailable {root.open(3);} else if !root.admin && !root.sharing {root.open(3); root.note = "Run as administrator to start sharing.";} else if root.ready && !root.busy {root.power(!root.sharing);} } speed: root.motion ? 170ms : 0ms; }
+        Hint { x: 21px; y: 64px; width: 303px; text: root.restoring ? "Off   ·   Wi-Fi Direct" : !root.sharing ? (root.busy && !root.ready ? "Starting   ·   " : "Off   ·   ") + (root.mobile ? "Mobile Hotspot" : "Wi-Fi Direct") + "   /   " + root.bands[root.target-band] : root.direct ? "Active · " + root.radio : "Active · Mobile Hotspot · " + root.bands[root.band]; }
+        Hint { x: 21px; y: 85px; width: 302px; font-size: 12px; color: #b1cde1; text: root.busy ? root.note : root.held && root.note == "Ready" ? "Wi-Fi band held until exit · Change in settings" : root.unavailable ? (root.custom ? "Rust router requires Npcap" : "Windows ICS restricted by policy") : root.sharing && root.live-source != "" && root.note == "Sharing enabled" ? root.live-source + "   ·   " + root.info : root.note; }
         Image { x: 20px; y: 103px; width: 300px; height: 72px; source: root.plot; image-fit: fill; }
         Hint { x: 21px; y: 181px; width: 298px; text: "PC traffic   ·   " + root.adapter; font-size: 12px; }
         for title[i] in ["Download","Upload"] : Rectangle {
@@ -201,16 +213,31 @@ export component Dashboard inherits Window {
                 name := Field { y: 86px; }
                 Hint { x: 0px; y: 136px; text: "Password"; }
                 pass := Field { y: 158px; secret: true; }
-                Hint { x: 0px; y: 208px; text: "Wi-Fi technology"; }
-                Label { x: 0px; y: 233px; text: "Wi-Fi Direct  ·  Automatic band"; }
-                Hint { x: 0px; y: 280px; text: "Windows Mobile Hotspot profile band"; }
-                for b[i] in root.bands : Button {
-                    x: i*107px; width: 102px; y: 302px; caption: b;
-                    primary: root.edit-band == i; tapped => {root.edit-band = i;}
+                Hint { x: 0px; y: 205px; text: "Hotspot technology"; }
+                for technology[i] in ["Wi-Fi Direct", "Mobile Hotspot"] : Button {
+                    x: i*162px; y: 228px; width: 154px; caption: technology;
+                    primary: root.edit-mobile == (i == 1);
+                    tapped => { if !root.busy && !root.sharing {
+                        root.edit-mobile = i == 1;
+                        if root.edit-mobile && root.edit-band == 3 {root.edit-band = 0;}
+                        root.error = "";
+                    } }
                 }
-                Hint { x: 0px; y: 348px; font-size: 12px;
+                Hint { x: 0px; y: 280px; text: "Hotspot band"; }
+                for b[i] in root.bands : Button {
+                    visible: !root.edit-mobile || i < 3;
+                    x: i*(root.edit-mobile ? 107px : 80px); width: root.edit-mobile ? 102px : 76px; y: 302px; caption: b;
+                    primary: root.edit-band == i; tapped => {if !root.sharing && !root.busy {root.edit-band = i;}}
+                }
+                if root.can-keep && !root.sharing && root.error == "" : Rectangle {
+                    x: 0px; y: 343px; height: 25px; width: 316px;
+                    Hint { x: 0px; text: "Keep PC on " + root.bands[root.edit-band] + " until exit"; }
+                    Toggle { x: 271px; y: 1px; controlled: true; on: root.edit-keep;
+                        requested => {if !root.busy {root.edit-keep = !root.edit-keep;}} }
+                }
+                Hint { visible: !root.can-keep || root.sharing || root.error != ""; x: 0px; y: 348px; font-size: 12px;
                     color: root.error == "" ? #b3b9c0 : #e3aba6;
-                    text: root.error != "" ? root.error : root.sharing ? "Switch off to edit the Windows profile" : "Save updates your Windows hotspot settings"; }
+                    text: root.error != "" ? root.error : root.sharing ? "Switch off to change settings" : root.edit-mobile ? (root.restricted ? "Windows policy restricts Mobile Hotspot" : root.custom ? "Saving switches routing to Windows ICS" : "Windows manages DHCP and sharing") : root.edit-band == 3 ? "Up to 4 tries, then falls back to 2.4 GHz" : root.edit-band == 0 ? "Windows chooses the channel" : "Starting restarts Wi-Fi. Stop restores settings."; }
                 Rule { y: 375px; }
                 Button { x: 125px; width: 91px; y: 389px; caption: "Cancel"; tapped => {root.open(0);} }
                 Button { x: 225px; width: 91px; y: 389px; caption: "Save"; primary: true;
@@ -218,7 +245,7 @@ export component Dashboard inherits Window {
                         root.error = root.validate(name.value,pass.value);
                         if root.error == "" {
                             if root.sharing {root.error = "Turn off sharing first.";}
-                            else if root.ready && !root.busy { root.save(name.value,pass.value,root.edit-band); }
+                            else if root.ready && !root.busy { root.save(name.value,pass.value,root.edit-band,root.edit-mobile,root.can-keep && root.edit-keep); }
                         }
                     }
                 }
@@ -278,9 +305,9 @@ export component Dashboard inherits Window {
                 }
                 Hint { x: 0px; y: 193px; text: "Sharing mode"; }
                 Button { x: 0px; y: 216px; width: 154px; caption: "Windows ICS"; primary: !root.custom; tapped => { if !root.sharing && !root.busy {root.custom = false;} } }
-                Button { x: 162px; y: 216px; width: 154px; caption: "Rust router"; primary: root.custom; tapped => {if !root.sharing && !root.busy {root.custom = true;}} }
+                Button { x: 162px; y: 216px; width: 154px; caption: "Rust router"; primary: root.custom; opacity: root.mobile ? 0.45 : 1; tapped => {if !root.sharing && !root.busy {if root.mobile {root.open(2);root.error = "Choose Wi-Fi Direct for Rust routing";} else {root.custom = true;}}} }
                 if !root.custom : Rectangle {
-                    Hint { x: 0px; y: 257px; width: 315px; height: 65px; wrap: word-wrap; text: root.restricted ? "Domain policy restricts ICS. Use Rust router only on authorized networks." : root.sharing ? root.info : "Windows manages leases. Your selection applies when you start sharing."; }
+                    Hint { x: 0px; y: 257px; width: 315px; height: 65px; wrap: word-wrap; text: root.restricted ? "Domain policy restricts ICS. Use Rust router only on authorized networks." : root.mobile ? "Mobile Hotspot uses Windows ICS. Select Wi-Fi Direct in Hotspot settings for Rust DHCP." : root.sharing ? root.info : "Windows manages leases. Your selection applies when you start sharing."; }
                     Rule { y: 326px; }
                     Label { x: 0px; y: 343px; text: "Interface motion"; }
                     Toggle { x: 271px; y: 341px; on <=> root.motion; }

@@ -1,5 +1,5 @@
 //! Session owner for the native router. Windows ICS is never activated here.
-use crate::{
+use super::{
     adapter,
     network::{Device, Result},
     port::Port,
@@ -99,6 +99,7 @@ fn validate(wan: Uplink, index: u32, attached: bool) -> Result<()> {
     Ok(())
 }
 pub struct Server {
+    status: std::sync::mpsc::Receiver<std::result::Result<(), String>>,
     _gateway: LocalGateway,
     run: Arc<AtomicBool>,
     g: Arc<Mutex<Gateway>>,
@@ -156,11 +157,7 @@ impl Server {
                 let mut last = Instant::now();
                 let mut log = std::env::args()
                     .any(|a| a == "--router-stats")
-                    .then(|| {
-                        std::env::current_exe().ok().and_then(|path| {
-                            std::fs::File::create_new(path.with_extension("router.log")).ok()
-                        })
-                    })
+                    .then(|| crate::diagnostics::new_log("router.log"))
                     .flatten();
                 let mut previous = None;
                 let start = Instant::now();
@@ -170,14 +167,23 @@ impl Server {
                         if let Some(f) = log.as_mut() {
                             use std::io::Write;
                             let router = gateway.lock().unwrap();
-                            let snapshot = (router.stats, router.clients().count());
+                            let snapshot = (
+                                router.stats,
+                                router.clients().count(),
+                                router.clients().filter(|c| c.2 > 0).count(),
+                                port.bytes,
+                            );
                             drop(router);
                             if previous != Some(snapshot) {
                                 let _ = writeln!(
                                     f,
-                                    "{}s GW={GW} leases={} {:?}",
+                                    "{}s GW={GW} leases={} limited={} tx_bytes={} batches={} single_frames={} {:?}",
                                     start.elapsed().as_secs(),
                                     snapshot.1,
+                                    snapshot.2,
+                                    port.bytes,
+                                    port.batches,
+                                    port.singles,
                                     snapshot.0
                                 );
                                 previous = Some(snapshot);
@@ -190,19 +196,17 @@ impl Server {
                     }
                     let mut router = gateway.lock().unwrap();
                     let mut count = 0;
-                    while count < 64 {
+                    while count < 128 {
                         let Some(packet) = port.read()? else { break };
                         router.input(packet);
                         count += 1
                     }
                     let packets = router.tick();
-                    let busy = router.busy();
+                    let delay = router.idle_delay(count, packets.len());
                     drop(router);
-                    for b in packets {
-                        port.write(&b)?
-                    }
-                    if count < 64 {
-                        thread::sleep(Duration::from_millis(if busy { 1 } else { 15 }))
+                    port.write_frames(&packets)?;
+                    if let Some(delay) = delay {
+                        port.wait(delay)
                     }
                 }
                 Ok(())
@@ -213,13 +217,26 @@ impl Server {
             active.store(false, Ordering::Release);
         });
         let server = Self {
+            status: rx,
             _gateway: gateway_address,
             worker: Some(worker),
             g,
             run,
         };
-        rx.recv_timeout(Duration::from_secs(5))??;
+        server.status.recv_timeout(Duration::from_secs(5))??;
         Ok((server, src.name))
+    }
+    pub fn failure(&self) -> Option<String> {
+        if self.running() {
+            return None;
+        }
+        Some(
+            self.status
+                .try_recv()
+                .ok()
+                .and_then(|r| r.err())
+                .unwrap_or_else(|| "Router worker stopped.".to_string()),
+        )
     }
     pub fn running(&self) -> bool {
         self.run.load(Ordering::Acquire)

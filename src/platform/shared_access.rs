@@ -1,5 +1,5 @@
 //! Scoped coordination with Windows' automatic DHCP server on Wi-Fi Direct.
-use crate::{adapter, network::Result};
+use super::{adapter, network::Result};
 use std::{net::Ipv4Addr, ptr::null_mut, thread::sleep, time::Duration};
 use windows_sys::{
     Win32::{
@@ -99,6 +99,7 @@ impl Pause {
         if !owns(index, &h)? {
             return Ok(None);
         }
+        super::network::progress("Waiting for DHCP confirmation…", false);
         let answer = unsafe {
             MessageBoxW(
                 null_mut(),
@@ -109,6 +110,7 @@ impl Pause {
                 MB_YESNO | MB_DEFBUTTON2 | MB_ICONWARNING | MB_SETFOREGROUND,
             )
         };
+        super::network::progress("Checking Windows sharing…", false);
         if answer != IDYES {
             return Err("Windows DHCP left running.".into());
         }

@@ -3,6 +3,8 @@
 /.tools/
 /dist/
 /.local/
+/artifacts/
+*.bundle
 *.pdb
 *.exe
 *.dll
@@ -15,8 +17,6 @@
 *.pcap
 *.pcapng
 *.dmp
-/service-test.txt
-/test-sharedaccess.ps1
 *.leases
 *.local.json
 .env

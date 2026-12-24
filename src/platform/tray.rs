@@ -126,10 +126,7 @@ impl Tray {
         let stop = std::rc::Rc::downgrade(&timer);
         let weak = ui.as_weak();
         let mut ticks = 0;
-        let Ok(path) = std::env::current_exe() else {
-            return timer;
-        };
-        let Ok(mut log) = std::fs::File::create_new(path.with_extension("tray.log")) else {
+        let Some(mut log) = crate::diagnostics::new_log("tray.log") else {
             return timer;
         };
         timer.start(

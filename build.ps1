@@ -6,9 +6,13 @@ if (Test-Path ".tools/cargo/bin/cargo.exe") {
     $env:PATH="$env:CARGO_HOME\bin;$env:PATH"
 }
 New-Item -ItemType Directory -Path dist -Force | Out-Null
-cargo build --locked -j 2
+cargo build --locked --release --target-dir target -j 2
 if ($LASTEXITCODE) { exit $LASTEXITCODE }
+$binary = 'target/release/HotSoul.exe'
 if (Get-Command strip.exe -ErrorAction SilentlyContinue) {
-    strip.exe -o dist/HotSoul.exe target/debug/HotSoul.exe
+    strip.exe -o target/release/HotSoul.stripped $binary
     if ($LASTEXITCODE) { exit $LASTEXITCODE }
-} else { Copy-Item target/debug/HotSoul.exe dist/HotSoul.exe }
+    $binary = 'target/release/HotSoul.stripped'
+}
+Copy-Item -LiteralPath $binary -Destination dist/HotSoul.exe -Force
+Write-Output "Built $PSScriptRoot\dist\HotSoul.exe"

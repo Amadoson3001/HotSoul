@@ -23,6 +23,7 @@ pub const GW: Ip = Ip::new(192, 168, 213, 1);
 struct Link {
     input: Option<Vec<u8>>,
     output: Vec<Vec<u8>>,
+    tx_limit: Option<usize>,
 }
 struct Rx(Vec<u8>);
 struct Tx<'a>(&'a mut Vec<Vec<u8>>);
@@ -52,6 +53,9 @@ impl Device for Link {
         Some((Rx(self.input.take()?), Tx(&mut self.output)))
     }
     fn transmit(&mut self, _: Tick) -> Option<Tx<'_>> {
+        if self.tx_limit.is_some_and(|max| self.output.len() >= max) {
+            return None;
+        }
         Some(Tx(&mut self.output))
     }
 }
@@ -66,11 +70,21 @@ fn stack(ip: Ip) -> (Interface, Link) {
     iface.set_any_ip(ip == GW);
     (iface, link)
 }
+// 256 KiB per direction enables TCP window scaling (shift 2) without
+// oversized bursts that overflow the Wi-Fi Direct adapter's transmit queue.
+const TCP_BUFFER: usize = 262_144;
+const UDP_BUFFER: usize = 1 << 20;
+const MAX_FRAMES_PER_TICK: usize = 32;
 fn endpoint() -> tcp::Socket<'static> {
     let mut s = tcp::Socket::new(
-        tcp::SocketBuffer::new(vec![0; 32768]),
-        tcp::SocketBuffer::new(vec![0; 32768]),
+        tcp::SocketBuffer::new(vec![0; TCP_BUFFER]),
+        tcp::SocketBuffer::new(vec![0; TCP_BUFFER]),
     );
+    // Without congestion control a large window blasts into the Wi-Fi Direct
+    // radio, drops packets, then collapses on retransmission timeouts.
+    s.set_congestion_control(tcp::CongestionControl::Reno);
+    s.set_nagle_enabled(false);
+    s.set_ack_delay(Some(smoltcp::time::Duration::from_millis(1)));
     s.set_timeout(Some(smoltcp::time::Duration::from_secs(300)));
     s
 }
@@ -100,6 +114,12 @@ impl Uplink {
                 return Err(io::Error::last_os_error());
             }
         }
+        if kind == Type::STREAM {
+            s.set_tcp_nodelay(true)?;
+        }
+        // Winsock defaults (~64 KiB) stall high-bandwidth flows between polls.
+        let _ = s.set_recv_buffer_size(UDP_BUFFER);
+        let _ = s.set_send_buffer_size(UDP_BUFFER);
         s.bind(&Addr::new(self.ip, 0).into())?;
         s.set_nonblocking(true)?;
         Ok(s)
@@ -267,7 +287,8 @@ fn datagram(src: Addr, dst: Addr, data: &[u8]) -> Vec<u8> {
 }
 impl Gateway {
     pub fn new(mac: Mac, wan: Uplink, pool: Pool) -> Self {
-        let (iface, link) = stack(GW);
+        let (iface, mut link) = stack(GW);
+        link.tx_limit = Some(MAX_FRAMES_PER_TICK);
         Self {
             stats: Stats::default(),
             mac,
@@ -525,11 +546,22 @@ impl Gateway {
         }
     }
     fn poll(&mut self) {
-        self.iface.poll(
+        self.iface.poll_ingress_single(
             Tick::from_millis(self.start.elapsed().as_millis() as i64),
             &mut self.link,
             &mut self.set,
         );
+    }
+    // A full queue is a signal to poll again, not to park the worker.
+    // Sleeping between every two bursts caps even a lossless TCP flow.
+    pub fn idle_delay(&self, received: usize, sent: usize) -> Option<Duration> {
+        if received >= 128 || sent > 0 {
+            None
+        } else if self.busy() {
+            Some(Duration::from_millis(1))
+        } else {
+            Some(Duration::from_millis(15))
+        }
     }
     pub fn busy(&self) -> bool {
         !self.tcp.is_empty() || !self.udp.is_empty()
@@ -555,10 +587,26 @@ impl Gateway {
             }
             true
         });
-        self.poll();
+        // smoltcp emits at most one segment per socket per egress pass.
+        // Drain the ready window without waiting for another ACK or timer tick.
+        let time = Tick::from_millis(self.start.elapsed().as_millis() as i64);
+        let budget = MAX_FRAMES_PER_TICK.saturating_sub(self.frames.len());
+        let tcp_budget = if self.udp.is_empty() {
+            budget
+        } else {
+            budget.saturating_sub(4)
+        };
+        self.link.tx_limit = Some(tcp_budget);
+        while self.link.output.len() < tcp_budget {
+            let before = self.link.output.len();
+            self.iface.poll_egress(time, &mut self.link, &mut self.set);
+            if self.link.output.len() == before {
+                break;
+            }
+        }
         let mut buf = [0; 1473];
         self.udp.retain(|k, (s, t)| {
-            for _ in 0..16 {
+            for _ in 0..budget.saturating_sub(self.link.output.len()).min(24) {
                 let Ok(n) = s.recv(&mut buf) else { break };
                 if n <= 1472 {
                     self.stats.udp_replies += 1;
@@ -578,7 +626,10 @@ impl Gateway {
                 self.frames.push(ethernet(c.mac, self.mac, 0x800, &pkt));
             }
         }
-        std::mem::take(&mut self.frames)
+        // Pace frames leaving the router so the Wi-Fi Direct driver's TX queue
+        // does not overflow on a large TCP window opening.
+        let n = self.frames.len().min(MAX_FRAMES_PER_TICK);
+        self.frames.drain(..n).collect()
     }
 }
 
@@ -588,6 +639,21 @@ mod tests {
     const AP: Mac = [2, 1, 2, 3, 4, 5];
     const PHONE: Mac = [2, 6, 7, 8, 9, 10];
     const IP: Ip = Ip::new(192, 168, 213, 10);
+    #[test]
+    fn idle_worker_parks_and_bulk_worker_drains() {
+        let g = router();
+        assert_eq!(g.idle_delay(0, 0), Some(Duration::from_millis(15)));
+        assert_eq!(g.idle_delay(0, MAX_FRAMES_PER_TICK), None);
+        assert_eq!(g.idle_delay(0, 1), None);
+        assert_eq!(g.idle_delay(128, 0), None);
+    }
+    #[test]
+    fn socket_buffers_support_window_scaling() {
+        let s = endpoint();
+        assert!(s.recv_capacity() >= 1 << 18);
+        assert!(s.send_capacity() >= 1 << 18);
+        assert_eq!(s.congestion_control(), tcp::CongestionControl::Reno);
+    }
     fn router() -> Gateway {
         let mut g = Gateway::new(
             AP,
@@ -819,5 +885,65 @@ mod tests {
             std::thread::sleep(Duration::from_millis(3));
         }
         panic!("no HTTP reply {:?}", set.get::<tcp::Socket>(h).state())
+    }
+
+    #[test]
+    #[ignore = "Local throughput comparison; no Wi-Fi or external network"]
+    fn bulk_download() {
+        const SIZE: usize = 8 * 1024 * 1024;
+        let mut g = router();
+        let listener = std::net::TcpListener::bind((Ip::LOCALHOST, 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let writer = std::thread::spawn(move || {
+            let (mut sock, _) = listener.accept().unwrap();
+            sock.set_write_timeout(Some(Duration::from_secs(20)))
+                .unwrap();
+            sock.write_all(&vec![42; SIZE]).unwrap();
+        });
+        let (mut iface, mut link) = stack(IP);
+        let mut set = SocketSet::new(vec![]);
+        let mut client = endpoint();
+        client
+            .connect(iface.context(), (Ip::LOCALHOST, port), 23456)
+            .unwrap();
+        let h = set.add(client);
+        let start = Instant::now();
+        let mut bytes = 0;
+        let mut rounds = 0;
+        while bytes < SIZE && start.elapsed().as_secs() < 20 {
+            let time = Tick::from_millis(start.elapsed().as_millis() as i64);
+            iface.poll(time, &mut link, &mut set);
+            for p in link.output.drain(..) {
+                g.input(&ethernet(AP, PHONE, 0x800, &p))
+            }
+            let frames = g.tick();
+            let delay = g.idle_delay(0, frames.len());
+            for p in frames {
+                link.input = Some(p[14..].to_vec());
+                iface.poll(time, &mut link, &mut set);
+                let sock = set.get_mut::<tcp::Socket>(h);
+                while sock.can_recv() {
+                    bytes += sock
+                        .recv(|b| {
+                            assert!(b.iter().all(|v| *v == 42));
+                            (b.len(), b.len())
+                        })
+                        .unwrap();
+                }
+            }
+            rounds += 1;
+            if let Some(delay) = delay {
+                std::thread::sleep(delay);
+            }
+        }
+        println!(
+            "{} bytes in {:?}, {} rounds, {:.1} Mbps",
+            bytes,
+            start.elapsed(),
+            rounds,
+            bytes as f64 * 8e-6 / start.elapsed().as_secs_f64()
+        );
+        assert_eq!(bytes, SIZE);
+        writer.join().unwrap();
     }
 }

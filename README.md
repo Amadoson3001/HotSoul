@@ -1,52 +1,56 @@
 # HotSoul
 
-A compact Windows hotspot controller built with Rust and Slint. The native dashboard lets you select an Ethernet or VPN adapter, configure Wi-Fi Direct and manage IPv4 clients.
+[![Windows build and tests](https://github.com/Amadoson3001/HotSoul/actions/workflows/windows.yml/badge.svg)](https://github.com/Amadoson3001/HotSoul/actions/workflows/windows.yml)
 
-![HotSoul dashboard with sample data and Rust router settings](docs/dashboard.png)
+**Turn a Windows PC into a Wi-Fi hotspot and choose how connected devices reach the internet.** HotSoul is a native Rust and Slint desktop app. Share Ethernet or a compatible VPN, inspect connected devices, and manage IPv4 access from a compact dashboard.
 
-## 0.6.1 for Windows
+[Setup and controls](docs/README.md) · [Troubleshooting](docs/troubleshooting.md) · [Network design](docs/networking.md) · [Contributing](CONTRIBUTING.md)
 
-Use **×** or **Alt+F4** during Wi-Fi Direct sharing to hide HotSoul in the system tray. Click the tray icon to reopen the dashboard. Use the power switch to stop sharing, or right-click the icon and choose **Stop HotSoul and exit**. Closing while idle exits the app.
+![HotSoul dashboard with the Rust DHCP settings open and a sample Ethernet source](docs/dashboard.png)
 
-| Area | Status |
-| --- | --- |
-| Desktop UI | Native Slint interface with software rendering and a collapsible settings panel |
-| Windows sharing | Uses Internet Connection Sharing where Windows policy allows it |
-| Rust router | Experimental DHCPv4, ARP, TCP and UDP forwarding, per-client IPv4 blocking and rate limits |
-| Verification | Loopback tests and a simulated client's external DNS and HTTP requests through WARP passed. A Windows Wi-Fi Direct test confirmed DHCP acknowledgment and bidirectional TCP and UDP traffic for a phone using the WARP uplink. The 0.6.0 tray check also passed. Verify phone connectivity, VPN exit and throughput on your own hardware. |
+*Sample data from the built-in dashboard check.*
 
-## Build
+## Choose a setup
 
-Use Windows, a current stable Rust toolchain with Cargo and the matching C++ build tools or MinGW linker. The build script also recognizes a project-local toolchain under `.tools`.
+| What you want | Hotspot technology | Sharing mode |
+| --- | --- | --- |
+| Let Windows manage the hotspot and address leases | Mobile Hotspot | Windows ICS |
+| Use Wi-Fi Direct with Windows-managed routing | Wi-Fi Direct | Windows ICS |
+| Set your own DHCP pool, lease duration and DNS server | Wi-Fi Direct | Rust router · experimental |
+
+The Rust router uses [Npcap](https://npcap.com/#download) on the hotspot interface. It forwards IPv4 TCP and UDP traffic through the selected internet connection. Windows still controls the radio. See [routing limits](docs/networking.md#rust-router) before relying on a VPN or device policy.
+
+## Build on Windows
+
+Install [stable Rust](https://rustup.rs/) and the matching C++ build tools or MinGW linker. Use a Wi-Fi adapter that supports the selected hotspot technology. Install Npcap separately if you plan to use the Rust router.
+
+Clone and build from PowerShell. If you already have the repository open, start with the build command.
 
 ```powershell
+git clone https://github.com/Amadoson3001/HotSoul.git
+Set-Location HotSoul
 .\build.ps1
 .\dist\HotSoul.exe
 ```
 
-Alternatively, run `cargo build --locked` and launch `target/debug/HotSoul.exe`. Only launch one copy. Build and run automated checks without administrator privileges.
+The build writes one executable to `dist\HotSoul.exe`. Exit the running copy from the tray before rebuilding. The [Cargo manifest](Cargo.toml) contains the current version.
 
-## Start sharing
+## Start your first hotspot
 
-1. Use a network you are authorized to share. Start HotSoul as administrator for live sharing.
-2. Under **Hotspot settings**, choose a network name and a unique password.
-3. Under **Internet & DHCP**, select the upstream adapter and sharing mode. Windows ICS manages its own DHCP. Rust router requires [Npcap](https://npcap.com/#download) installed separately and a compatible Wi-Fi Direct adapter.
-4. For Rust router, choose a host range from 2 through 254, a lease duration from 1 through 168 hours and a reachable IPv4 DNS server. HotSoul adds `192.168.213.1/24` to the private Wi-Fi Direct interface for the session and advertises it as the gateway. Existing addresses stay in place.
-5. Turn on the hotspot. On a trusted phone, disable cellular data and check the assigned IP, gateway, DNS and HTTPS connectivity. Verify the public exit IP separately for each VPN.
+1. Connect the PC to a network you have permission to share. Ethernet is a good first test.
+2. In **Hotspot settings**, enter a network name and a unique password. Choose a technology, start with **Auto** for the band and click **Save**.
+3. In **Internet & DHCP**, select the internet source and routing mode. Use **Run as administrator** for live sharing.
+4. Turn on the dashboard switch. Connect a phone, turn off cellular data and open an HTTPS page to check the connection.
 
-**DHCP conflict** — When Windows SharedAccess binds UDP 67 on the new private adapter, HotSoul offers to pause it. Choose Yes only if other Windows sharing can be interrupted. HotSoul checks the owner again before pausing it. Unknown or ambiguous listeners still block startup.
+Closing the window during sharing keeps HotSoul in the system tray. Use the dashboard switch to stop sharing or choose **Stop HotSoul and exit** from the tray menu.
 
-The service stays paused while the Rust router runs, including in the tray. HotSoul requests restoration on startup failure, normal stop or exit. No service startup type is changed. Forced termination or a crash can prevent cleanup. Check Windows Services if this happens.
+> [!IMPORTANT]
+> If Windows is already serving DHCP on the hotspot, the Rust router may ask to pause SharedAccess. This can interrupt other Windows sharing. HotSoul requests restoration when sharing stops. Read the [DHCP conflict guide](docs/troubleshooting.md#dhcp-conflict) before accepting.
 
-## Development
+## What to expect
 
-```powershell
-cargo test --locked
-.\target\debug\HotSoul.exe --check
-.\target\debug\HotSoul.exe --check --tray-check
-.\target\debug\HotSoul.exe --probe
-```
+- **Windows only.** The desktop networking backend currently targets Windows. Fixed Wi-Fi Direct bands and Compat mode target the Intel Wireless-AC 8265.
+- **One band at a time** on the tested adapter. Windows chooses the channel. The displayed radio rate and PC traffic graph do not measure a phone’s internet speed.
+- **IPv4 device controls.** Blocking filters forwarded traffic. A device can remain associated with Wi-Fi. The Rust router does not implement IPv6 forwarding, bridging or inbound port forwarding.
 
-Tests include local TCP and UDP echo servers. The UI check uses sample data and writes screenshots. The probe reports Windows hotspot status, source adapters, Npcap and DHCP listeners without starting sharing. The optional `measure.ps1` script reports startup time, CPU and memory usage.
-
-See [network design and limitations](docs/networking.md) for the packet path, session lifecycle and test boundaries. Keep personal screenshots, logs, captures, installers and local configuration out of commits.
+For faster repeated starts, see [Keep a band ready](docs/README.md#keep-a-band-ready). To build, test or change HotSoul, start with the [contributor guide](CONTRIBUTING.md).
