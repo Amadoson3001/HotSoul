@@ -4,7 +4,7 @@ A compact Windows hotspot controller built with Rust and Slint. The native dashb
 
 ![HotSoul dashboard with sample data and Rust router settings](docs/dashboard.png)
 
-## 0.6.0 for Windows
+## 0.6.1 for Windows
 
 Use **×** or **Alt+F4** during Wi-Fi Direct sharing to hide HotSoul in the system tray. Click the tray icon to reopen the dashboard. Use the power switch to stop sharing, or right-click the icon and choose **Stop HotSoul and exit**. Closing while idle exits the app.
 
@@ -13,7 +13,7 @@ Use **×** or **Alt+F4** during Wi-Fi Direct sharing to hide HotSoul in the syst
 | Desktop UI | Native Slint interface with software rendering and a collapsible settings panel |
 | Windows sharing | Uses Internet Connection Sharing where Windows policy allows it |
 | Rust router | Experimental DHCPv4, ARP, TCP and UDP forwarding, per-client IPv4 blocking and rate limits |
-| Verification | Local socket tests passed. On Windows, the Rust router started with WARP after the approved DHCP handoff and remained active when the dashboard closed and reopened. Verify phone connectivity, VPN exit and throughput on your own hardware. |
+| Verification | Loopback tests and a simulated client's external DNS and HTTP requests through WARP passed. A Windows Wi-Fi Direct test confirmed DHCP acknowledgment and bidirectional TCP and UDP traffic for a phone using the WARP uplink. The 0.6.0 tray check also passed. Verify phone connectivity, VPN exit and throughput on your own hardware. |
 
 ## Build
 
@@ -31,7 +31,7 @@ Alternatively, run `cargo build --locked` and launch `target/debug/HotSoul.exe`.
 1. Use a network you are authorized to share. Start HotSoul as administrator for live sharing.
 2. Under **Hotspot settings**, choose a network name and a unique password.
 3. Under **Internet & DHCP**, select the upstream adapter and sharing mode. Windows ICS manages its own DHCP. Rust router requires [Npcap](https://npcap.com/#download) installed separately and a compatible Wi-Fi Direct adapter.
-4. For Rust router, choose a host range from 2 through 254, a lease duration from 1 through 168 hours and a reachable IPv4 DNS server. The gateway is `192.168.213.1/24`.
+4. For Rust router, choose a host range from 2 through 254, a lease duration from 1 through 168 hours and a reachable IPv4 DNS server. HotSoul adds `192.168.213.1/24` to the private Wi-Fi Direct interface for the session and advertises it as the gateway. Existing addresses stay in place.
 5. Turn on the hotspot. On a trusted phone, disable cellular data and check the assigned IP, gateway, DNS and HTTPS connectivity. Verify the public exit IP separately for each VPN.
 
 **DHCP conflict** — When Windows SharedAccess binds UDP 67 on the new private adapter, HotSoul offers to pause it. Choose Yes only if other Windows sharing can be interrupted. HotSoul checks the owner again before pausing it. Unknown or ambiguous listeners still block startup.

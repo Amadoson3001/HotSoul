@@ -21,12 +21,68 @@ fn label(mac: Mac) -> String {
         .collect::<Vec<_>>()
         .join(":")
 }
-fn validate(wan: Uplink, index: u32) -> Result<()> {
+use windows_sys::Win32::{
+    NetworkManagement::IpHelper::*,
+    Networking::WinSock::{AF_INET, IpDadStatePreferred, IpDadStateTentative},
+};
+// Own just the extra address on the Wi-Fi Direct LUID. Never replace Windows addresses.
+struct LocalGateway(MIB_UNICASTIPADDRESS_ROW);
+impl LocalGateway {
+    fn attach(index: u32) -> Result<Self> {
+        let mut entry = MIB_UNICASTIPADDRESS_ROW::default();
+        unsafe {
+            InitializeUnicastIpAddressEntry(&mut entry);
+            if ConvertInterfaceIndexToLuid(index, &mut entry.InterfaceLuid) != 0 {
+                return Err("Hotspot adapter lost.".into());
+            }
+            entry.Address.Ipv4.sin_family = AF_INET;
+            entry.Address.Ipv4.sin_addr.S_un.S_addr = u32::from_ne_bytes(GW.octets());
+            entry.OnLinkPrefixLength = 24;
+            entry.SkipAsSource = true;
+            let code = CreateUnicastIpAddressEntry(&entry);
+            if code != 0 {
+                return Err(format!("Cannot add gateway ({code}).").into());
+            }
+        }
+        let mut guard = Self(entry);
+        for _ in 0..60 {
+            if unsafe { GetUnicastIpAddressEntry(&mut guard.0) } != 0 {
+                break;
+            }
+            match guard.0.DadState {
+                IpDadStatePreferred => return Ok(guard),
+                IpDadStateTentative => thread::sleep(Duration::from_millis(100)),
+                _ => break,
+            }
+        }
+        Err("Hotspot gateway unavailable.".into())
+    }
+}
+impl Drop for LocalGateway {
+    fn drop(&mut self) {
+        let mut current = self.0;
+        unsafe {
+            if GetUnicastIpAddressEntry(&mut current) == 0
+                && (self.0.CreationTimeStamp == 0
+                    || current.CreationTimeStamp == self.0.CreationTimeStamp)
+            {
+                DeleteUnicastIpAddressEntry(&current);
+            }
+        }
+    }
+}
+fn validate(wan: Uplink, index: u32, attached: bool) -> Result<()> {
     let ips = adapter::addresses();
     if !ips.iter().any(|&(i, a, _)| i == wan.index && a == wan.ip) {
         return Err("Selected adapter disconnected.".into());
     }
-    for &(_, ip, prefix) in &ips {
+    if attached && !ips.contains(&(index, GW, 24)) {
+        return Err("Hotspot gateway lost.".into());
+    }
+    for &(i, ip, prefix) in &ips {
+        if attached && (i, ip, prefix) == (index, GW, 24) {
+            continue;
+        }
         let mask = u32::MAX
             .checked_shl(32 - prefix.min(24) as u32)
             .unwrap_or(0);
@@ -43,6 +99,7 @@ fn validate(wan: Uplink, index: u32) -> Result<()> {
     Ok(())
 }
 pub struct Server {
+    _gateway: LocalGateway,
     run: Arc<AtomicBool>,
     g: Arc<Mutex<Gateway>>,
     worker: Option<thread::JoinHandle<()>>,
@@ -70,11 +127,11 @@ impl Server {
             ip,
             index: src.index,
         };
-        validate(wan, index)?;
+        validate(wan, index, false)?;
         if pool.dns.octets()[..3] == GW.octets()[..3] || pool.dns == ip {
             return Err("Choose external IPv4 DNS.".into());
         }
-        use windows_sys::Win32::NetworkManagement::IpHelper::*;
+
         let mut row = MIB_IF_ROW2 {
             InterfaceIndex: index,
             ..Default::default()
@@ -82,6 +139,7 @@ impl Server {
         if unsafe { GetIfEntry2(&mut row) } != 0 || row.PhysicalAddressLength != 6 {
             return Err("Missing Wi-Fi Direct MAC.".into());
         }
+        let gateway_address = LocalGateway::attach(index)?;
         let g = Arc::new(Mutex::new(Gateway::new(
             row.PhysicalAddress[..6].try_into()?,
             wan,
@@ -96,9 +154,38 @@ impl Server {
                 let mut port = Port::open(id)?;
                 tx.send(Ok(()))?;
                 let mut last = Instant::now();
+                let mut log = std::env::args()
+                    .any(|a| a == "--router-stats")
+                    .then(|| {
+                        std::env::current_exe().ok().and_then(|path| {
+                            std::fs::File::create_new(path.with_extension("router.log")).ok()
+                        })
+                    })
+                    .flatten();
+                let mut previous = None;
+                let start = Instant::now();
                 while active.load(Ordering::Acquire) {
                     if last.elapsed() > Duration::from_secs(1) {
-                        validate(wan, index)?;
+                        validate(wan, index, true)?;
+                        if let Some(f) = log.as_mut() {
+                            use std::io::Write;
+                            let router = gateway.lock().unwrap();
+                            let snapshot = (router.stats, router.clients().count());
+                            drop(router);
+                            if previous != Some(snapshot) {
+                                let _ = writeln!(
+                                    f,
+                                    "{}s GW={GW} leases={} {:?}",
+                                    start.elapsed().as_secs(),
+                                    snapshot.1,
+                                    snapshot.0
+                                );
+                                previous = Some(snapshot);
+                            }
+                            if start.elapsed().as_secs() >= 900 {
+                                log = None;
+                            }
+                        }
                         last = Instant::now()
                     }
                     let mut router = gateway.lock().unwrap();
@@ -126,6 +213,7 @@ impl Server {
             active.store(false, Ordering::Release);
         });
         let server = Self {
+            _gateway: gateway_address,
             worker: Some(worker),
             g,
             run,

@@ -61,7 +61,7 @@ impl Engine {
         }
         devices.sort_by(|a,b|a.mac.cmp(&b.mac));
         self.rules.retain(|mac,(ip,_,_)|devices.iter().any(|d|&d.mac==mac && d.ip==ip.to_string()));
-        let (source,details)=self.direct.as_ref().map(|d|(d.source.clone(),if let Some(server)=&d.server{if server.running(){"Rust NAT + DHCP".to_owned()}else{"DHCP stopped. Restart hotspot.".to_owned()}}else{crate::adapter::status(d.index)})).unwrap_or_default();
+        let (source,details)=self.direct.as_ref().map(|d|(d.source.clone(),if let Some(server)=&d.server{if server.running(){"GW 192.168.213.1".to_owned()}else{"DHCP stopped. Restart hotspot.".to_owned()}}else{crate::adapter::status(d.index)})).unwrap_or_default();
         Ok(Snapshot{source,details,direct,on,ready:on||status==State::Off,name:c.Ssid()?.to_string(),
             pass:c.Passphrase()?.to_string(),band:c.Band().unwrap_or(Band::Auto).0,devices})
     }

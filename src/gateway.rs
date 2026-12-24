@@ -113,18 +113,46 @@ struct Stream {
     fin: bool,
 }
 impl Stream {
-    fn pump(&mut self, s: &mut tcp::Socket) -> io::Result<()> {
+    fn pump(&mut self, s: &mut tcp::Socket, stats: &mut Stats) -> io::Result<()> {
         if !self.connected {
-            if let Some(e) = self.wan.take_error()? {
-                return Err(e);
+            if self.started.elapsed() > Duration::from_secs(12) {
+                return Err(io::ErrorKind::TimedOut.into());
             }
-            if self.wan.peer_addr().is_err() {
-                if self.started.elapsed() > Duration::from_secs(12) {
-                    return Err(io::ErrorKind::TimedOut.into());
+            // Winsock can report the peer before a nonblocking connect finishes.
+            #[cfg(windows)]
+            {
+                use std::os::windows::io::AsRawSocket;
+                use windows_sys::Win32::Networking::WinSock::*;
+                let mut poll = WSAPOLLFD {
+                    fd: self.wan.as_raw_socket() as SOCKET,
+                    events: POLLWRNORM,
+                    revents: 0,
+                };
+                match unsafe { WSAPoll(&mut poll, 1, 0) } {
+                    0 => return Ok(()),
+                    SOCKET_ERROR => {
+                        return Err(io::Error::from_raw_os_error(unsafe { WSAGetLastError() }));
+                    }
+                    _ => {}
                 }
-                return Ok(());
+                if let Some(e) = self.wan.take_error()? {
+                    return Err(e);
+                }
+                if poll.revents & POLLWRNORM == 0 {
+                    return Err(io::ErrorKind::NotConnected.into());
+                }
+            }
+            #[cfg(not(windows))]
+            {
+                if let Some(e) = self.wan.take_error()? {
+                    return Err(e);
+                }
+                if self.wan.peer_addr().is_err() {
+                    return Ok(());
+                }
             }
             self.connected = true;
+            stats.tcp_opened += 1;
         }
         if s.can_recv() {
             s.recv(|buf| transfer(self.wan.write(buf))).unwrap()?;
@@ -142,6 +170,7 @@ impl Stream {
                     let r = self.wan.read(buf);
                     let eof = matches!(r, Ok(0));
                     let (n, status) = transfer(r);
+                    stats.tcp_reply_bytes += n as u64;
                     (n, status.map(|_| eof))
                 })
                 .unwrap()?;
@@ -181,7 +210,20 @@ impl Client {
         true
     }
 }
+#[derive(Debug, Default, Copy, Clone, PartialEq, Eq)]
+pub struct Stats {
+    pub offers: u64,
+    pub acks: u64,
+    pub arp: u64,
+    pub gateway_pings: u64,
+    pub udp_sent: u64,
+    pub udp_replies: u64,
+    pub tcp_opened: u64,
+    pub tcp_errors: u64,
+    pub tcp_reply_bytes: u64,
+}
 pub struct Gateway {
+    pub stats: Stats,
     mac: Mac,
     wan: Uplink,
     pool: Pool,
@@ -227,6 +269,7 @@ impl Gateway {
     pub fn new(mac: Mac, wan: Uplink, pool: Pool) -> Self {
         let (iface, link) = stack(GW);
         Self {
+            stats: Stats::default(),
             mac,
             wan,
             pool,
@@ -289,7 +332,11 @@ impl Gateway {
             self.remove(mac)
         }
         let Some(r) = reply else { return };
+        if r[242] == 2 {
+            self.stats.offers += 1;
+        }
         if r[242] == 5 {
+            self.stats.acks += 1;
             let ip = Ip::new(r[16], r[17], r[18], r[19]);
             let expiry = Instant::now() + Duration::from_secs((self.pool.hours * 3600) as u64);
             if let Some(c) = self.clients.get_mut(&ip).filter(|c| c.mac == mac) {
@@ -345,6 +392,9 @@ impl Gateway {
                 a.extend(self.mac);
                 a.extend(GW.octets());
                 a.extend(&b[22..32]);
+                self.stats.arp += 1;
+                // Pad short Ethernet frames to the minimum size without the FCS.
+                a.resize(46, 0);
                 self.frames.push(ethernet(mac, self.mac, 0x806, &a));
             }
             return;
@@ -386,11 +436,18 @@ impl Gateway {
             || c.expiry <= Instant::now()
             || b[..6] != self.mac
             || !c.allow(b.len())
-            || ip.hop_limit() < 2
+            || ip.hop_limit() == 0
         {
             return;
         }
-        if dst.octets()[..3] == GW.octets()[..3]
+        if dst == GW && ip.next_header() == IpProtocol::Icmp && data.first() == Some(&8) {
+            self.stats.gateway_pings += 1;
+            self.link.input = Some(b[14..14 + ip.total_len() as usize].to_vec());
+            self.poll();
+            return;
+        }
+        if ip.hop_limit() < 2
+            || dst.octets()[..3] == GW.octets()[..3]
             || dst.is_multicast()
             || dst.is_broadcast()
             || dst.is_unspecified()
@@ -418,6 +475,7 @@ impl Gateway {
             }
             if let Some((s, t)) = self.udp.get_mut(&k) {
                 if s.send(u.payload()).is_ok() {
+                    self.stats.udp_sent += 1;
                     *t = Instant::now()
                 }
             }
@@ -446,6 +504,7 @@ impl Gateway {
                 {
                     return;
                 }
+
                 let mut local = endpoint();
                 if local.listen((dst, t.dst_port())).is_err() {
                     return;
@@ -490,7 +549,8 @@ impl Gateway {
                 self.set.remove(v.handle);
                 return false;
             }
-            if v.pump(s).is_err() {
+            if v.pump(s, &mut self.stats).is_err() {
+                self.stats.tcp_errors += 1;
                 s.abort()
             }
             true
@@ -501,6 +561,7 @@ impl Gateway {
             for _ in 0..16 {
                 let Ok(n) = s.recv(&mut buf) else { break };
                 if n <= 1472 {
+                    self.stats.udp_replies += 1;
                     *t = Instant::now();
                     self.link
                         .output
@@ -559,6 +620,25 @@ mod tests {
             assert_eq!(frames[0][58..62], IP.octets());
         }
         g
+    }
+    #[test]
+    fn gateway_echo() {
+        let mut g = router();
+        assert_eq!(g.stats.acks, 1);
+        let mut pkt = datagram(Addr::new(IP, 1), Addr::new(GW, 1), b"ping");
+        let mut ip = Ipv4Packet::new_unchecked(&mut pkt[..]);
+        ip.set_next_header(IpProtocol::Icmp);
+        ip.fill_checksum();
+        let mut echo = Icmpv4Packet::new_unchecked(ip.payload_mut());
+        echo.set_msg_type(Icmpv4Message::EchoRequest);
+        echo.set_msg_code(0);
+        echo.fill_checksum();
+        g.input(&ethernet(AP, PHONE, 0x800, &pkt));
+        let reply = g.tick().pop().unwrap();
+        assert_eq!(reply[26..30], GW.octets());
+        assert_eq!(reply[30..34], IP.octets());
+        assert_eq!(reply[34], 0);
+        assert_eq!(&reply[42..], b"ping");
     }
     #[test]
     fn limit_and_arp() {
@@ -673,5 +753,71 @@ mod tests {
             "TCP roundtrip failed {:?}",
             set.get::<tcp::Socket>(h).state()
         )
+    }
+
+    #[test]
+    #[ignore = "Requires a real IPv4 uplink and permission to query Cloudflare"]
+    fn internet_uplink() {
+        let mut g = router();
+        g.wan = Uplink {
+            ip: std::env::var("HOTSOUL_IP").unwrap().parse().unwrap(),
+            index: std::env::var("HOTSOUL_IF").unwrap().parse().unwrap(),
+        };
+        let remote = Ip::new(1, 1, 1, 1);
+        let q=b"\x14\x21\x01\x00\x00\x01\x00\x00\x00\x00\x00\x00\x07example\x03com\x00\x00\x01\x00\x01";
+        g.input(&ethernet(
+            AP,
+            PHONE,
+            0x800,
+            &datagram(Addr::new(IP, 54321), Addr::new(remote, 53), q),
+        ));
+        let start = Instant::now();
+        loop {
+            if let Some(reply) = g.tick().pop() {
+                assert_eq!(&reply[42..44], &q[..2]);
+                assert!(reply[49] > 0);
+                println!("UDP DNS reply through router");
+                break;
+            }
+            assert!(start.elapsed().as_secs() < 5, "DNS timed out");
+            std::thread::sleep(Duration::from_millis(3));
+        }
+        let (mut iface, mut link) = stack(IP);
+        let mut set = SocketSet::new(vec![]);
+        let mut s = endpoint();
+        s.connect(iface.context(), (remote, 80), 23456).unwrap();
+        let h = set.add(s);
+        let mut sent = false;
+        while start.elapsed().as_secs() < 15 {
+            let now = Tick::from_millis(start.elapsed().as_millis() as i64);
+            iface.poll(now, &mut link, &mut set);
+            for p in link.output.drain(..) {
+                g.input(&ethernet(AP, PHONE, 0x800, &p))
+            }
+            for p in g.tick() {
+                link.input = Some(p[14..].to_vec());
+                iface.poll(now, &mut link, &mut set);
+            }
+            let s = set.get_mut::<tcp::Socket>(h);
+            if !s.is_open() {
+                panic!("closed sent={sent}")
+            }
+            if s.can_send() && !sent {
+                s.send_slice(
+                    b"HEAD / HTTP/1.1\r\nHost: one.one.one.one\r\nConnection: close\r\n\r\n",
+                )
+                .unwrap();
+                sent = true;
+            }
+            if s.recv_queue() >= 12 {
+                let mut b = [0; 12];
+                s.recv_slice(&mut b).unwrap();
+                assert!(b.starts_with(b"HTTP/"));
+                println!("TCP reply through router: {}", String::from_utf8_lossy(&b));
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(3));
+        }
+        panic!("no HTTP reply {:?}", set.get::<tcp::Socket>(h).state())
     }
 }
