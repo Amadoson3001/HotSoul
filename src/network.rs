@@ -245,6 +245,7 @@ pub fn bind(ui:&crate::Dashboard)->(std::sync::mpsc::Sender<Command>,std::thread
         let pool=if ui.get_custom(){Some(crate::dhcp::Pool::parse(&ui.get_first(),&ui.get_last(),&ui.get_hours(),&ui.get_dns()).ok()?)}else{None};
         Some(Command::Start(ui.get_choice().to_string(),pool))
     }).flatten();
+    if startup.is_some(){ui.set_busy(true);ui.set_note("Starting hotspot…".into());}
     let thread=std::thread::spawn(move||{
         let initialized=init().is_ok();
         let mut engine=None;
@@ -303,7 +304,10 @@ pub fn bind(ui:&crate::Dashboard)->(std::sync::mpsc::Sender<Command>,std::thread
                 }
                 if action {ui.set_busy(false);}
                 let ok=problem.is_none();
-                if let Some(error)=problem {ui.set_note(error.into());}
+                if let Some(error)=problem {
+                    ui.set_note(error.into());
+                    if !active && !ui.window().is_visible(){let _=ui.show();}
+                }
                 else if action||reset||active!=ui.get_sharing()||ui.get_note().starts_with("Reading") {
                     ui.set_note(if active {"Sharing enabled"} else {"Ready"}.into());
                 }

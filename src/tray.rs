@@ -119,6 +119,53 @@ impl Tray {
             Some(Self(hwnd))
         }
     }
+    // Exercise the real close callback and tray event against a running session.
+    pub fn check_session(self: std::rc::Rc<Self>, ui: &Dashboard) -> std::rc::Rc<slint::Timer> {
+        use std::{io::Write, time::Duration};
+        let timer = std::rc::Rc::new(slint::Timer::default());
+        let stop = std::rc::Rc::downgrade(&timer);
+        let weak = ui.as_weak();
+        let mut ticks = 0;
+        let Ok(path) = std::env::current_exe() else {
+            return timer;
+        };
+        let Ok(mut log) = std::fs::File::create_new(path.with_extension("tray.log")) else {
+            return timer;
+        };
+        timer.start(
+            slint::TimerMode::Repeated,
+            Duration::from_secs(1),
+            move || {
+                let Some(ui) = weak.upgrade() else { return };
+                let active = ui.get_sharing() && ui.get_direct() && ui.get_custom();
+                if ticks == 0 && !active {
+                    return;
+                }
+                ticks += 1;
+                if ticks == 2 && active {
+                    ui.invoke_exit();
+                }
+                if matches!(ticks, 2 | 9 | 12 | 30 | 60) {
+                    let _ = writeln!(
+                        log,
+                        "t={ticks} visible={} router={active} leases={} status={}",
+                        ui.window().is_visible(),
+                        slint::Model::row_count(&ui.get_clients()),
+                        ui.get_info()
+                    );
+                }
+                if ticks == 9 {
+                    self.test_restore();
+                }
+                if ticks == 60 {
+                    if let Some(t) = stop.upgrade() {
+                        t.stop();
+                    }
+                }
+            },
+        );
+        timer
+    }
     pub fn test_restore(&self) {
         unsafe {
             PostMessageW(self.0, EVENT, 0, WM_LBUTTONUP as isize);

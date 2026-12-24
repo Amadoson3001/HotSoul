@@ -98,7 +98,7 @@ fn main() -> Result<(), slint::PlatformError> {
         else { "".into() }
     });
     ui.on_minimize(move || weak.unwrap().window().set_minimized(true));
-    #[cfg(windows)] let tray=tray::Tray::new(&ui);
+    #[cfg(windows)] let tray=tray::Tray::new(&ui).map(std::rc::Rc::new);
     #[cfg(windows)] let has_tray=tray.is_some();
     #[cfg(not(windows))] let has_tray=false;
     let close=move |ui:&Dashboard|{
@@ -184,6 +184,10 @@ fn main() -> Result<(), slint::PlatformError> {
         last=now;
     });
     ui.show()?;
+    #[cfg(windows)]
+    let _tray_check = if !checking && std::env::args().any(|a|a=="--live-tray-check") && std::env::args().any(|a|a=="--share-test") {
+        tray.clone().map(|t| t.check_session(&ui))
+    } else {None};
     if std::env::args().any(|arg|arg=="--check") {
         let weak=ui.as_weak();
         slint::Timer::single_shot(Duration::from_millis(10),move || {

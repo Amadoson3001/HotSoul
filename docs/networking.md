@@ -10,9 +10,11 @@
 | `src/rules.rs` | Windows Filtering Platform and Traffic Control rules for Windows mode |
 | `src/nat.rs`, `src/lib.rs` | Standalone mapping model and offline self-check |
 
+During Rust startup, `src/shared_access.rs` checks the current SharedAccess process ID against the IPv4 UDP listener table. All port 67 listeners must belong to that process and the new private interface. The service guard is owned by the Wi-Fi Direct session. The independent tray window in `src/tray.rs` keeps that session accessible while the dashboard is hidden.
+
 ## Rust router
 
-The Wi-Fi Direct publisher creates a private interface. HotSoul opens that interface in non-promiscuous mode using the system Npcap installation. The Rust gateway answers DHCP and ARP and associates each lease with a client MAC address. An overlapping local subnet or competing DHCP listener prevents startup.
+The Wi-Fi Direct publisher creates a private interface. HotSoul opens that interface in non-promiscuous mode using the system Npcap installation. The Rust gateway answers DHCP and ARP and associates each lease with a client MAC address. An overlapping local subnet or unresolved DHCP conflict prevents startup.
 
 TCP uses smoltcp on the client side and a separate outbound stream. UDP uses connected sockets per flow. The router binds outbound sockets to the selected Windows IPv4 interface and address. Windows routing and VPN policy affect reachability. The current limits are 256 TCP flows and 512 UDP flows.
 
@@ -26,5 +28,7 @@ No IPv6 routing, ICMP relay, fragmentation, inbound port forwarding or bridging 
 - `cargo test --locked` includes simulated client Ethernet frames and real loopback sockets.
 - `--check` tests the dashboard with sample data. `--probe` inspects Windows configuration.
 - `--share-test`, `--start-check`, `--client-check` and `--cycle` can change live networking. Use only on an authorized test system. They are excluded from CI.
+
+Add `--live-tray-check` to a Rust `--share-test` session to exercise the dashboard close callback and tray restore event. The diagnostic writes a new .tray.log beside the executable and skips the check if that file already exists. It leaves the hotspot running for manual testing.
 
 For hardware acceptance, verify an actual lease, DNS resolution, HTTPS with cellular data disabled, VPN exit, blocking and unblocking, sustained transfer rate and session cleanup. Successful startup alone establishes none of those results.

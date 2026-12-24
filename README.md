@@ -4,18 +4,16 @@ A compact Windows hotspot controller built with Rust and Slint. The native dashb
 
 ![HotSoul dashboard with sample data and Rust router settings](docs/dashboard.png)
 
-**Development branch** — Tray behavior and the SharedAccess pause prompt still need hardware verification. The new build script outputs `dist/HotSoul.exe`. Use `main` for the previous prototype.
+## 0.6.0 for Windows
 
-## Project status
-
-The `main` branch contains the 0.5.1 prototype. The `feature/tray-dhcp` branch contains work in progress on background operation and DHCP conflict handling.
+Use **×** or **Alt+F4** during Wi-Fi Direct sharing to hide HotSoul in the system tray. Click the tray icon to reopen the dashboard. Use the power switch to stop sharing, or right-click the icon and choose **Stop HotSoul and exit**. Closing while idle exits the app.
 
 | Area | Status |
 | --- | --- |
 | Desktop UI | Native Slint interface with software rendering and a collapsible settings panel |
 | Windows sharing | Uses Internet Connection Sharing where Windows policy allows it |
 | Rust router | Experimental DHCPv4, ARP, TCP and UDP forwarding, per-client IPv4 blocking and rate limits |
-| Verification | Local socket tests passed. Wi-Fi Direct startup succeeded in a controlled test. Phone internet access, VPN exit and real throughput still need verification. |
+| Verification | Local socket tests passed. On Windows, the Rust router started with WARP after the approved DHCP handoff and remained active when the dashboard closed and reopened. Verify phone connectivity, VPN exit and throughput on your own hardware. |
 
 ## Build
 
@@ -36,13 +34,16 @@ Alternatively, run `cargo build --locked` and launch `target/debug/HotSoul.exe`.
 4. For Rust router, choose a host range from 2 through 254, a lease duration from 1 through 168 hours and a reachable IPv4 DNS server. The gateway is `192.168.213.1/24`.
 5. Turn on the hotspot. On a trusted phone, disable cellular data and check the assigned IP, gateway, DNS and HTTPS connectivity. Verify the public exit IP separately for each VPN.
 
-**Another DHCP server is active** means a second responder could give clients conflicting addresses. Windows SharedAccess can bind UDP 67 as soon as the radio starts. Version 0.5.1 stops startup in this case. It does not disable Windows services. Closing this version ends the HotSoul session.
+**DHCP conflict** — When Windows SharedAccess binds UDP 67 on the new private adapter, HotSoul offers to pause it. Choose Yes only if other Windows sharing can be interrupted. HotSoul checks the owner again before pausing it. Unknown or ambiguous listeners still block startup.
+
+The service stays paused while the Rust router runs, including in the tray. HotSoul requests restoration on startup failure, normal stop or exit. No service startup type is changed. Forced termination or a crash can prevent cleanup. Check Windows Services if this happens.
 
 ## Development
 
 ```powershell
 cargo test --locked
 .\target\debug\HotSoul.exe --check
+.\target\debug\HotSoul.exe --check --tray-check
 .\target\debug\HotSoul.exe --probe
 ```
 

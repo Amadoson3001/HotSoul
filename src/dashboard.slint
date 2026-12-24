@@ -155,7 +155,7 @@ export component Dashboard inherits Window {
         x: 0px; y: 0px; width: parent.width; height: 44px;
         Image { source: @image-url("wifi.svg"); width: 23px; height: 23px; x: 18px; }
         Label { x: 49px; text: "HotSoul"; font-weight: 600; font-size: 16px; }
-        Hint { x: 123px; text: root.busy ? "Working…" : root.admin ? "Admin" : "Windows"; font-size: 12px; }
+        Hint { x: 123px; text: root.busy ? "Working…" : root.sharing && root.direct ? "Close to tray" : root.admin ? "Admin" : "Windows"; font-size: 12px; }
         TouchArea {
             x: 0px; width: parent.width - 88px;
             moved => { if self.pressed { root.drag((self.mouse-x - self.pressed-x)/1px,(self.mouse-y - self.pressed-y)/1px); } }
