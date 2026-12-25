@@ -53,7 +53,7 @@ pub fn neighbor(mac: &str) -> Option<Ipv4Addr> {
             std::slice::from_raw_parts((*table).Table.as_ptr(), (*table).NumEntries as usize);
         let result = rows
             .iter()
-            .filter(|r| r.PhysicalAddressLength == 6 && r.State >= 2)
+            .filter(|r| r.PhysicalAddressLength == 6 && (2..=5).contains(&r.State))
             .find_map(|r| {
                 if r.PhysicalAddress[..6] != target {
                     return None;

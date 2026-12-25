@@ -10,11 +10,19 @@ Start with the first step that fails. A phone must discover the network, connect
 2. Check the band and channel. A phone can support 5 GHz and still miss certain channels. Try **2.4 GHz** for a compatibility test or **Compat** on the supported Intel adapter.
 3. If the adapter cannot change bands, disconnect the PC from Wi-Fi and keep Ethernet connected. Try **Auto** on other adapters.
 
+If Windows aborts Wi-Fi Direct during startup, HotSoul has not started DHCP yet. For **Wi-Fi busy**, check whether Mobile Hotspot, another copy of HotSoul or wireless projection is using the adapter. For **Wi-Fi radio unavailable**, turn Wi-Fi on and try **Auto**.
+
+## Use HotSoul DHCP
+
+Choose **Wi-Fi Direct** in **Hotspot settings**, save, then select **Rust router** under **Network → Settings**. The router requires Npcap. If Windows ICS is restricted and Npcap is detected, **Start with Rust router** selects Wi-Fi Direct and starts the router. Use this mode only where network sharing is permitted.
+
+Approve the Windows administrator prompt to continue startup. After joining, check the phone's Wi-Fi details for an address on the subnet shown on the dashboard. If the phone has a saved static address, switch it to DHCP and reconnect.
+
 ## DHCP conflict
 
 Windows SharedAccess may already be listening on UDP port 67 on the new Wi-Fi Direct adapter. Two DHCP servers can give a phone conflicting settings.
 
-HotSoul offers to pause SharedAccess only when it can verify that the listener belongs to that service on the private interface. Choose **Yes** only if interrupting other Windows sharing is acceptable. Choosing **No** leaves the service running and cancels Rust router startup.
+When HotSoul verifies that SharedAccess owns the private DHCP listener, choose **Yes** in **Choose DHCP server** to let Windows assign addresses while HotSoul routes traffic. The custom pool, lease time and DNS fields do not apply in this mode. Choose **No** to use the custom pool. This opens a separate confirmation to pause SharedAccess. Choose **Yes** only if interrupting other Windows sharing is acceptable. Choosing **No** leaves the service running and cancels Rust router startup.
 
 If ownership is unclear, HotSoul stops startup. Check for another running copy, Windows Mobile Hotspot or another sharing utility. Stop only sessions you manage. There is no need to disable the Windows service permanently.
 
@@ -23,7 +31,7 @@ If ownership is unclear, HotSoul stops startup. Check for another running copy, 
 | Phone Wi-Fi details | What to check |
 | --- | --- |
 | No IPv4 address or a `169.254.x.x` address | Use DHCP on the phone, check for a conflict and reconnect. |
-| Unexpected gateway | In Rust mode, expect `192.168.213.1`. Windows ICS uses its own addressing. Check for a saved static address. |
+| Unexpected gateway | In Rust mode, compare with the dashboard gateway. Windows ICS uses its own addressing. Check for a saved static address. |
 | Correct gateway but no sites open | Check the selected adapter, DNS server and internet access from the PC. Try a direct Ethernet source to isolate VPN routing. |
 | Only one device fails | Inspect **Devices** for a block or cap. Recheck the phone’s current private Wi-Fi address. |
 

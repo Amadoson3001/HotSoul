@@ -10,6 +10,7 @@ use windows_sys::{
 };
 
 struct Handle(SC_HANDLE);
+unsafe impl Send for Handle {}
 impl Drop for Handle {
     fn drop(&mut self) {
         unsafe {
@@ -89,7 +90,47 @@ fn owns(index: u32, h: &Handle) -> Result<bool> {
         Ok(eligible(&ports, &ips, status.dwProcessId))
     }
 }
+pub fn service_state() -> Option<u32> {
+    unsafe {
+        let scm = Handle(OpenSCManagerW(null_mut(), null_mut(), SC_MANAGER_CONNECT));
+        if scm.0.is_null() {
+            return None;
+        }
+        let h = OpenServiceW(scm.0, w!("SharedAccess"), SERVICE_QUERY_STATUS);
+        if h.is_null() {
+            return None;
+        }
+        query(&Handle(h)).ok().map(|s| s.dwCurrentState)
+    }
+}
 pub struct Pause(Handle);
+pub fn standalone(index: u32) -> Result<bool> {
+    if adapter::listeners(67)?.is_empty() {
+        return Ok(false);
+    }
+    owns(index, &service()?)
+}
+
+pub fn use_windows_dhcp(index: u32) -> Result<bool> {
+    if !standalone(index)? {
+        return Ok(false);
+    }
+    let answer = unsafe {
+        MessageBoxW(
+            null_mut(),
+            w!(
+                "Use Windows DHCP with the Rust router?\n\nYes: Windows assigns addresses so Wi-Fi Direct can track connections. HotSoul still routes traffic through the selected adapter.\n\nNo: use the custom DHCP pool instead. Some devices may reconnect every 30 seconds."
+            ),
+            w!("HotSoul — Choose DHCP server"),
+            MB_YESNOCANCEL | MB_ICONQUESTION | MB_SETFOREGROUND,
+        )
+    };
+    match answer {
+        IDYES => Ok(true),
+        IDNO => Ok(false),
+        _ => Err("Startup cancelled.".into()),
+    }
+}
 impl Pause {
     pub fn offer(index: u32) -> Result<Option<Self>> {
         if adapter::listeners(67)?.is_empty() {
@@ -122,11 +163,14 @@ impl Pause {
             return Err("Windows refused to pause DHCP.".into());
         }
         let pause = Self(h);
-        for _ in 0..60 {
+        for _ in 0..600 {
+            if super::network::cancelled() {
+                return Err("Startup cancelled.".into());
+            }
             if query(&pause.0)?.dwCurrentState == SERVICE_STOPPED {
                 return Ok(Some(pause));
             }
-            sleep(Duration::from_millis(100))
+            sleep(Duration::from_millis(10))
         }
         Err("Windows DHCP is still stopping.".into())
     }
@@ -134,7 +178,7 @@ impl Pause {
 impl Drop for Pause {
     fn drop(&mut self) {
         let mut requested = false;
-        for _ in 0..100 {
+        for _ in 0..1000 {
             match query(&self.0).map(|s| s.dwCurrentState) {
                 Ok(SERVICE_RUNNING) => return,
                 Ok(SERVICE_STOPPED) if !requested => {
@@ -142,7 +186,7 @@ impl Drop for Pause {
                 }
                 _ => {}
             }
-            sleep(Duration::from_millis(100))
+            sleep(Duration::from_millis(10))
         }
         unsafe {
             MessageBoxW(

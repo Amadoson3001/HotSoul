@@ -1,4 +1,4 @@
-mod adapter;
+pub(crate) mod adapter;
 mod dhcp;
 mod direct;
 pub(crate) mod network;

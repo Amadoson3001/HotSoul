@@ -117,7 +117,17 @@ impl Leases {
                 || !(pool.start..=pool.end).contains(&requested[3])
                 || !free(&requested[3])
             {
-                return None;
+                let mut nak = vec![0u8; 240];
+                nak[..3].copy_from_slice(&[2, 1, 6]);
+                nak[4..8].copy_from_slice(&p[4..8]);
+                nak[10] = 128;
+                nak[28..34].copy_from_slice(&mac);
+                nak[236..].copy_from_slice(&p[236..240]);
+                nak.extend([53, 1, 6, 54, 4]);
+                nak.extend(gw.octets());
+                nak.push(255);
+                nak.resize(300, 0);
+                return Some(nak);
             }
             requested[3]
         } else if let Some((host, _, _)) = self.0.get(&mac) {
@@ -154,7 +164,10 @@ impl Leases {
         let mut out = vec![0u8; 240];
         out[..3].copy_from_slice(&[2, 1, 6]);
         out[4..8].copy_from_slice(&p[4..8]);
-        out[10] = 128;
+        out[10] = p[10] & 0x80;
+        if kind == 3 && p[12..16] == ip {
+            out[12..16].copy_from_slice(&ip);
+        }
         out[16..20].copy_from_slice(&ip);
         out[28..34].copy_from_slice(&mac);
         out[236..].copy_from_slice(&p[236..240]);
@@ -209,11 +222,22 @@ mod tests {
         p.extend([50, 4, 192, 168, 137, 10, 12, 6]);
         p.extend(b"iPhone");
         p.push(255);
-        assert!(leases.reply(&p, gw, pool).is_none());
+        let conflict = leases.reply(&p, gw, pool).unwrap();
+        assert_eq!(conflict[242], 6);
         p[29] = 0;
         let ack = leases.reply(&p, gw, pool).unwrap();
         assert_eq!(ack[242], 5);
         assert!(ack.windows(6).any(|s| s == [6, 4, 1, 1, 1, 1]));
         assert_eq!(leases.hostname([2, 0, 0, 0, 0, 0]), Some("iPhone"));
+
+        // Wrong-subnet INIT-REBOOT must receive DHCPNAK; wrong server-ID must be ignored.
+        let mut reboot = vec![0; 236];
+        reboot[..3].copy_from_slice(&[1, 1, 6]);
+        reboot[28..34].copy_from_slice(&[2, 0, 0, 0, 0, 9]);
+        reboot.extend([99, 130, 83, 99, 53, 1, 3, 50, 4, 10, 0, 0, 5, 255]);
+        assert_eq!(leases.reply(&reboot, gw, pool).unwrap()[242], 6);
+        reboot.pop();
+        reboot.extend([54, 4, 10, 0, 0, 1, 255]);
+        assert!(leases.reply(&reboot, gw, pool).is_none());
     }
 }

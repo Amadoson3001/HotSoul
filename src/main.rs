@@ -8,7 +8,7 @@ mod qr;
 use platform::{network, tray, verify};
 use slint::{ComponentHandle, Image, LogicalSize, Rgba8Pixel, SharedPixelBuffer, Timer, TimerMode};
 use std::time::{Duration, Instant};
-slint::slint! { export { Dashboard, Client } from "ui/dashboard.slint"; }
+slint::slint! { #[edition = "1.19"] export { Dashboard, Client, UplinkInfo } from "ui/dashboard.slint"; }
 
 const COMPACT_W: f32 = 360.0;
 const EXPANDED_W: f32 = 740.0;
@@ -104,7 +104,11 @@ impl CounterTracker {
                 std::slice::from_raw_parts((*table).Table.as_ptr(), (*table).NumEntries as usize);
             let result = rows
                 .iter()
-                .filter(|r| r.OperStatus == 1 && matches!(r.Type, 6 | 71))
+                .filter(|r| {
+                    r.OperStatus == 1
+                        && matches!(r.Type, 6 | 71)
+                        && !platform::adapter::is_wifi_direct(&r.Description)
+                })
                 .min_by_key(|r| {
                     (
                         r.InterfaceAndOperStatusFlags._bitfield & 1 == 0,
@@ -436,6 +440,10 @@ fn main() -> Result<(), slint::PlatformError> {
     }
     let started = Instant::now();
     let ui = Dashboard::new()?;
+    ui.on_find_uplink(|name, profiles| {
+        use slint::Model;
+        profiles.iter().find(|p| p.name == name).unwrap_or_default()
+    });
     let weak = ui.as_weak();
     ui.on_validate(|name, pass| {
         if name.trim().is_empty() || name.len() > 32 {
@@ -514,23 +522,27 @@ fn main() -> Result<(), slint::PlatformError> {
     });
     let weak = ui.as_weak();
     let checking = std::env::args().any(|arg| arg == "--check");
+    let last_saved_cfg: std::rc::Rc<std::cell::RefCell<Option<config::Config>>> =
+        std::rc::Rc::new(std::cell::RefCell::new(None));
     if !checking {
         let cfg = config::Config::load();
-        ui.set_choice(cfg.choice.into());
+        ui.set_choice(cfg.choice.clone().into());
         ui.set_custom(cfg.custom);
         ui.set_mobile(cfg.mobile);
         ui.set_target_band(cfg.target_band);
         ui.set_keep_band(cfg.keep_band);
-        ui.set_first(cfg.first.into());
-        ui.set_last(cfg.last.into());
-        ui.set_hours(cfg.hours.into());
-        ui.set_dns(cfg.dns.into());
+        ui.set_first(cfg.first.clone().into());
+        ui.set_last(cfg.last.clone().into());
+        ui.set_hours(cfg.hours.clone().into());
+        ui.set_dns(cfg.dns.clone().into());
         ui.set_hotspot_graph(cfg.prefer_hotspot_graph);
         if !cfg.last_ssid.is_empty() {
-            ui.set_ssid(cfg.last_ssid.into());
+            ui.set_ssid(cfg.last_ssid.clone().into());
         }
+        *last_saved_cfg.borrow_mut() = Some(cfg);
     }
     let weak_prefs = ui.as_weak();
+    let last_saved_cb = last_saved_cfg.clone();
     ui.on_save_prefs(move || {
         if checking {
             return;
@@ -554,7 +566,11 @@ fn main() -> Result<(), slint::PlatformError> {
                 ssid
             },
         };
-        cfg.save();
+        let mut prev = last_saved_cb.borrow_mut();
+        if prev.as_ref() != Some(&cfg) {
+            cfg.save();
+            *prev = Some(cfg);
+        }
     });
     #[cfg(windows)]
     let worker = (!checking).then(|| network::bind(&ui));
@@ -659,6 +675,18 @@ fn main() -> Result<(), slint::PlatformError> {
         let now_sample = tracker.poll(hs_idx, u.get_hotspot_graph());
         let elapsed = time.elapsed().as_secs_f32().max(0.001);
         time = Instant::now();
+        if elapsed > 3.0 {
+            // Skip stale interval (e.g. after restoring from tray) so the graph doesn't spike.
+            last = now_sample.map(|(id, rx, tx, _)| (id, rx, tx));
+            if let Some((_, _, _, name)) = now_sample
+                && name != last_adapter
+            {
+                u.set_adapter(name.into());
+                last_adapter.clear();
+                last_adapter.push_str(name);
+            }
+            return;
+        }
         let (adapter_s, down_val, up_val, next_last) =
             if let (Some((id, a, b)), Some((next, c, d, name))) = (last, now_sample)
                 && id == next
@@ -669,14 +697,12 @@ fn main() -> Result<(), slint::PlatformError> {
                 let up = (d - b) as f32 * 0.000008 / elapsed;
                 graph.push(down, up);
                 (name, Some(down), Some(up), Some((next, c, d)))
+            } else if let Some((next, rx, tx, name)) = now_sample {
+                graph.clear();
+                (name, None, None, Some((next, rx, tx)))
             } else {
                 graph.clear();
-                (
-                    "No adapter data",
-                    None,
-                    None,
-                    now_sample.map(|(id, rx, tx, _)| (id, rx, tx)),
-                )
+                ("No adapter data", None, None, None)
             };
         if adapter_s != last_adapter {
             u.set_adapter(adapter_s.into());
@@ -795,23 +821,39 @@ fn main() -> Result<(), slint::PlatformError> {
                 snapshot(&u, "qr.png");
                 u.set_sharing(false);
                 u.set_clients(Default::default());
-                // Internet & DHCP row: y=40+425+23=488
+                // Network row
                 click(&u, 150., 488.);
                 assert_eq!(u.get_page(), 3);
-                // Source 2 (CloudflareWARP): y=40+74+4+68+17=203
-                click(&u, 541., 203.);
+                u.set_uplinks(slint::ModelRc::from(
+                    &[UplinkInfo {
+                        name: "Ethernet".into(),
+                        address: "192.0.2.24".into(),
+                        gateway: "192.0.2.1".into(),
+                    }][..],
+                ));
+                click(&u, 632., 110.);
+                assert!(u.get_network_settings());
+                // Select each source in Settings.
+                click(&u, 541., 245.);
                 assert_eq!(u.get_choice().as_str(), "CloudflareWARP");
-                // Source 1 (Ethernet): y=40+74+4+34+17=169
-                click(&u, 541., 169.);
+                // Source 1 (Ethernet): y=40+42+74+4+34+17=211
+                click(&u, 541., 211.);
                 assert_eq!(u.get_choice().as_str(), "Ethernet");
                 u.set_restricted(true);
                 click(&u, 313., 92.);
                 assert!(!u.get_sharing());
                 snapshot(&u, "policy.png");
+                u.set_npcap(true);
+                u.set_mobile(true);
+                click(&u, 260., 150.);
+                assert!(u.get_custom() && !u.get_mobile() && u.get_sharing());
+                click(&u, 313., 92.);
+                assert!(!u.get_sharing());
+                u.set_custom(false);
                 u.set_restricted(false);
                 snapshot(&u, "routing.png");
-                // Rust router segmented button: x=359+22+169+82=632, y=40+218+18=276
-                click(&u, 632., 276.);
+                // Rust router segmented button: x=359+22+169+82=632, y=40+42+218+18=318
+                click(&u, 632., 318.);
                 assert!(u.get_custom());
                 u.set_restricted(true);
                 u.set_npcap(false);
@@ -843,9 +885,25 @@ fn main() -> Result<(), slint::PlatformError> {
                 assert!(!u.get_sharing());
                 let panel = u.as_weak();
                 slint::Timer::single_shot(Duration::from_millis(200), move || {
-                    snapshot(&panel.unwrap(), "dhcp.png")
+                    let u = panel.unwrap();
+                    snapshot(&u, "dhcp.png");
+                    click(&u, 460., 110.);
+                    assert!(!u.get_network_settings());
+                    u.set_sharing(true);
+                    u.set_live_source("Ethernet".into());
+                    u.set_lan_address("192.168.137.1".into());
+                    u.set_lan_mask("255.255.255.0".into());
+                    u.set_lan_network("192.168.137.0/24".into());
+                    u.set_dhcp_provider("Windows".into());
                 });
-                slint::Timer::single_shot(Duration::from_millis(300), move || {
+                slint::Timer::single_shot(Duration::from_millis(500), move || {
+                    snapshot(&u, "network.png");
+                    u.set_sharing(false);
+                    u.set_live_source("".into());
+                    u.set_lan_address("".into());
+                    u.set_lan_mask("".into());
+                    u.set_lan_network("".into());
+                    u.set_dhcp_provider("".into());
                     // Hotspot settings row: y=438
                     click(&u, 150., 438.);
                     assert_eq!(u.get_page(), 2);
@@ -886,6 +944,7 @@ fn main() -> Result<(), slint::PlatformError> {
     ui.invoke_save_prefs();
     #[cfg(windows)]
     if let Some((tx, thread)) = worker {
+        network::CANCEL_START.store(true, std::sync::atomic::Ordering::Release);
         let _ = tx.send(network::Command::Quit);
         let _ = thread.join();
     }

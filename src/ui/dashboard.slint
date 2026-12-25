@@ -403,6 +403,16 @@ component Field inherits Rectangle {
     }
 }
 
+component NetworkRow inherits Rectangle {
+    in property <string> caption;
+    in property <string> value;
+    in property <bool> accent;
+    width: 336px;
+    height: 28px;
+    Hint { x: 12px; width: 124px; height: parent.height; text: root.caption; }
+    Label { x: 136px; width: 188px; height: parent.height; horizontal-alignment: right; color: root.accent ? #88c5ff : #eef2f8; font-weight: 500; text: root.value == "" ? "—" : root.value; }
+}
+export struct UplinkInfo { name: string, address: string, gateway: string }
 export struct Client { mac: string, ip: string, rate: int, name: string, speed: string }
 
 export component Dashboard inherits Window {
@@ -429,7 +439,7 @@ export component Dashboard inherits Window {
     callback validate(string, string) -> string;
     callback validate-dhcp(string, string, string, string) -> string;
     callback power(bool);
-    callback elevate();
+    callback elevate(bool);
     callback save(string, string, int, bool, bool);
     callback policy(string, string, int);
 
@@ -447,6 +457,15 @@ export component Dashboard inherits Window {
     in-out property <string> choice: "Automatic";
     in property <string> live-source;
     in property <string> info;
+    in property <string> lan-address;
+    in property <string> lan-network;
+    in property <string> lan-mask;
+    in property <string> dhcp-provider;
+    in property <[UplinkInfo]> uplinks;
+    pure callback find-uplink(string, [UplinkInfo]) -> UplinkInfo;
+    private property <string> selected-source: root.sharing && root.live-source != "" ? root.live-source : root.choice;
+    private property <UplinkInfo> profile: root.find-uplink(root.selected-source, root.uplinks);
+    in-out property <bool> network-settings: false;
     in-out property <bool> custom: false;
     in-out property <string> first: "100";
     in-out property <string> last: "180";
@@ -456,6 +475,15 @@ export component Dashboard inherits Window {
     in property <bool> restricted;
     in property <bool> npcap;
     private property <bool> unavailable: !root.sharing && (root.custom ? !root.npcap : root.restricted);
+    private property <bool> offer-router: !root.custom && root.restricted && root.npcap && root.ready;
+    function start-sharing() {
+        if root.admin {
+            root.pending-action = 1;
+            root.power(true);
+        } else {
+            root.elevate(true);
+        }
+    }
     in property <bool> sharing;
     in property <bool> direct;
     in property <string> radio;
@@ -498,11 +526,21 @@ export component Dashboard inherits Window {
     in property <bool> held;
     private property <bool> edit-keep;
     private property <bool> can-keep: !root.edit-mobile && (root.edit-band == 1 || root.edit-band == 2);
-    in property <bool> mobile;
+    in-out property <bool> mobile;
     private property <bool> edit-mobile;
     in property <bool> restoring;
     in property <string> ssid: "HotSoul";
     in property <string> password;
+    changed ssid => {
+        if root.page == 4 {
+            root.refresh-qr();
+        }
+    }
+    changed password => {
+        if root.page == 4 {
+            root.refresh-qr();
+        }
+    }
     in property <int> band;
     in property <int> target-band;
 
@@ -534,6 +572,7 @@ export component Dashboard inherits Window {
             root.selected = root.clients[0].mac;
         }
         if next == 3 {
+            if root.page != 3 { root.network-settings = root.unavailable; }
             root.dhcp-error = root.validate-dhcp(root.first, root.last, root.hours, root.dns);
         }
         if next == 4 {
@@ -577,7 +616,6 @@ export component Dashboard inherits Window {
             }
             return reject;
         }
-    }
 
     // Crisp outer border around the frameless window.
     Rectangle {
@@ -719,7 +757,7 @@ export component Dashboard inherits Window {
             height: 18px;
             font-size: 12px;
             color: root.busy
-                ? (root.pending-action == 2 || root.sharing ? #f0b97a : #8bc0f0)
+                ? (root.pending-action == 2 ? #f0b97a : #8bc0f0)
                 : root.sharing
                 ? #93e4c1
                 : #9aa3b0;
@@ -727,7 +765,7 @@ export component Dashboard inherits Window {
             text: root.restoring
                 ? "Off · Wi-Fi Direct"
                 : root.busy
-                ? (root.pending-action == 2 || root.sharing ? "Stopping · " : "Starting · ") + (root.mobile ? "Mobile Hotspot" : "Wi-Fi Direct") + " · " + root.bands[root.target-band]
+                ? (root.pending-action == 2 ? "Stopping · " : root.pending-action == 1 ? "Starting · " : (root.sharing ? "Updating · " : "Saving · ")) + (root.mobile ? "Mobile Hotspot" : "Wi-Fi Direct") + " · " + root.bands[root.target-band]
                 : !root.sharing
                 ? "Off · " + (root.mobile ? "Mobile Hotspot" : "Wi-Fi Direct") + " · " + root.bands[root.target-band]
                 : root.direct
@@ -756,14 +794,13 @@ export component Dashboard inherits Window {
             requested => {
                 if root.unavailable {
                     root.open(3);
-                } else if !root.admin && !root.sharing {
-                    root.open(3);
-                    root.note = "Run as administrator to start sharing.";
                 } else if !root.ready && !root.busy {
                     root.note = "Still reading Windows hotspot…";
+                } else if !root.busy && !root.sharing {
+                    root.start-sharing();
                 } else if !root.busy {
-                    root.pending-action = root.sharing ? 2 : 1;
-                    root.power(!root.sharing);
+                    root.pending-action = 2;
+                    root.power(false);
                 }
             }
         }
@@ -783,7 +820,7 @@ export component Dashboard inherits Window {
                 ? #8ab8e6
                 : #8e97a6;
             text: root.busy
-                ? (root.pending-action == 2 || root.sharing ? "Stopping hotspot…" : "Working on your request…")
+                ? (root.pending-action == 2 ? "Stopping hotspot…" : root.pending-action == 1 ? "Starting hotspot…" : "Working on your request…")
                 : root.held && root.note == "Ready"
                 ? "Wi-Fi band held until exit"
                 : root.unavailable
@@ -905,7 +942,7 @@ export component Dashboard inherits Window {
                 height: 24px;
                 primary: true;
                 caption: "Elevate";
-                tapped => { if !root.busy { root.elevate(); } }
+                tapped => { if !root.busy { root.elevate(false); } }
             }
         }
         if !root.busy && root.unavailable : Rectangle {
@@ -919,25 +956,26 @@ export component Dashboard inherits Window {
             border-color: #5e3137;
             Label {
                 x: 10px;
-                width: (!root.custom && root.npcap && !root.mobile) ? 186px : 218px;
+                width: root.offer-router ? 162px : 218px;
                 height: 32px;
                 text: root.custom ? "Npcap required for Rust router" : "Windows ICS restricted";
                 font-size: 12px;
                 color: #f4b6bc;
             }
             ActionButton {
-                x: (!root.custom && root.npcap && !root.mobile) ? 198px : 234px;
+                x: root.offer-router ? 174px : 234px;
                 y: 4px;
-                width: (!root.custom && root.npcap && !root.mobile) ? 114px : 78px;
+                width: root.offer-router ? 138px : 78px;
                 height: 24px;
                 font-size: 11.5px;
                 danger: true;
-                caption: (!root.custom && root.npcap && !root.mobile) ? "Use Rust router" : "Configure";
+                caption: root.offer-router ? "Start with Rust router" : "Configure";
                 tapped => {
-                    if !root.custom && root.npcap && !root.mobile {
+                    if root.offer-router {
+                        root.mobile = false;
                         root.custom = true;
                         root.save-prefs();
-                        root.note = "Switched to Rust router";
+                        root.start-sharing();
                     } else {
                         root.open(3);
                     }
@@ -1050,7 +1088,7 @@ export component Dashboard inherits Window {
             x: 11px;
             y: 425px;
             width: 336px;
-            caption: "Internet & DHCP";
+            caption: "Network";
             summary: (root.sharing && root.live-source != "" ? root.live-source : root.choice) + (root.custom ? " · Router" : " · ICS");
             active: root.page == 3;
             glyph: @image-url("settings.svg");
@@ -1098,7 +1136,7 @@ export component Dashboard inherits Window {
                 font-size: 19px;
                 font-weight: 700;
                 color: #f4f6f9;
-                text: root.content == 1 ? "Devices" : root.content == 2 ? "Hotspot settings" : root.content == 4 ? "Join with QR" : "Internet & DHCP";
+                text: root.content == 1 ? "Devices" : root.content == 2 ? "Hotspot settings" : root.content == 4 ? "Join with QR" : "Network";
             }
             ActionButton {
                 x: 306px;
@@ -1470,7 +1508,7 @@ export component Dashboard inherits Window {
                 }
             }
 
-            // Panel 3: Internet & DHCP
+            // Panel 3: Network
             Rectangle {
                 opacity: root.content == 3 ? 1 : 0;
                 y: root.content == 3 ? 0px : 8px;
@@ -1480,204 +1518,235 @@ export component Dashboard inherits Window {
                 animate opacity { duration: 170ms; easing: ease-out; }
                 animate y { duration: 190ms; easing: cubic-bezier(0.22, 1, 0.36, 1); }
 
-                Hint { x: 0px; y: 52px; height: 18px; text: root.sharing ? "Sharing from" : "Share internet from"; }
                 Rectangle {
-                    x: 0px;
-                    y: 74px;
-                    width: 336px;
-                    height: 112px;
-                    border-radius: 8px;
-                    background: #15171b;
-                    border-width: 1px;
-                    border-color: #2a2f39;
-                    sources-list := Flickable {
-                        x: 4px;
-                        y: 4px;
-                        width: 328px;
-                        height: 104px;
-                        content-height: max(self.height, root.sources.length * 34px);
-                        content-width: self.width;
-                        for source[i] in root.sources : SourceRow {
-                            x: 0px;
-                            y: i * 34px;
-                            width: root.sources.length > 3 ? 320px : 328px;
-                            caption: source;
-                            chosen: source == (root.sharing && root.live-source != "" ? root.live-source : root.choice);
-                            locked: root.sharing || root.busy;
-                            pick => {
-                                root.choice = source;
-                                root.save-prefs();
-                            }
-                        }
+                    y: 53px; width: 336px; height: 34px;
+                    background: #13161b; border-radius: 7px; border-width: 1px; border-color: #2b313b;
+                    SegButton { x: 3px; y: 3px; width: 164px; height: 28px; caption: "Overview"; selected: !root.network-settings; tapped => { root.network-settings = false; } }
+                    SegButton { x: 169px; y: 3px; width: 164px; height: 28px; caption: "Settings"; selected: root.network-settings; tapped => { root.network-settings = true; } }
+                }
+                if !root.network-settings : Rectangle {
+                    y: 99px; width: 336px; height: 310px;
+                    Label { x: 0px; y: 0px; width: 158px; height: 20px; text: "Internet source"; font-weight: 600; }
+                    Hint { x: 162px; y: 0px; width: 174px; height: 20px; horizontal-alignment: right; text: root.custom && (!root.sharing || root.direct) ? "Rust router" : "Windows ICS"; }
+                    Rectangle {
+                        y: 26px; width: 336px; height: 90px; background: #15181e; border-color: #2b313b; border-width: 1px; border-radius: 8px;
+                        NetworkRow { y: 3px; caption: "Adapter"; value: root.selected-source; }
+                        NetworkRow { y: 31px; caption: "IPv4 address"; value: root.profile.address; }
+                        NetworkRow { y: 59px; caption: "Default gateway"; value: root.profile.gateway; }
                     }
-                    if root.sources.length > 3 : Rectangle {
-                        x: parent.width - 6px;
-                        y: 4px - sources-list.content-y * (104px / sources-list.content-height);
-                        width: 3px;
-                        height: 104px * (104px / sources-list.content-height);
-                        background: #5b6575;
-                        border-radius: 2px;
+                    Label { x: 0px; y: 129px; width: 216px; height: 22px; text: "Hotspot LAN"; font-weight: 600; }
+                    Pill { x: 232px; y: 130px; width: 104px; caption: root.sharing ? "Hotspot on" : "Hotspot off"; text-color: root.sharing ? #67e0ad : #aeb6c3; fill: root.sharing ? #16352d : #282e37; }
+                    Rectangle {
+                        y: 157px; width: 336px; height: 146px; background: #15181e; border-color: #2b313b; border-width: 1px; border-radius: 8px;
+                        NetworkRow { y: 3px; caption: "Gateway IPv4"; value: root.lan-address; accent: root.lan-address != ""; }
+                        NetworkRow { y: 31px; caption: "Network"; value: root.lan-network; }
+                        NetworkRow { y: 59px; caption: "Subnet mask"; value: root.lan-mask; }
+                        NetworkRow { y: 87px; caption: "DHCP server"; value: root.sharing ? root.dhcp-provider : "Inactive"; }
+                        NetworkRow { y: 115px; caption: "Devices"; value: root.sharing ? root.clients.length + "" : "—"; }
                     }
                 }
-
-                Hint { x: 0px; y: 198px; height: 18px; text: "Sharing mode"; }
                 Rectangle {
-                    x: 0px;
-                    y: 218px;
-                    width: 336px;
-                    height: 36px;
-                    border-radius: 7px;
-                    background: #15171b;
-                    border-width: 1px;
-                    border-color: #2a2f39;
-                    opacity: root.sharing || root.busy ? 0.45 : 1;
-                    animate opacity { duration: 150ms; easing: ease-out; }
-                    // Sliding pill highlight
+                    visible: root.network-settings;
+                    y: 42px; width: 336px; height: 372px; clip: true;
+                    Hint { x: 0px; y: 52px; height: 18px; text: root.sharing ? "Sharing from" : "Share internet from"; }
                     Rectangle {
-                        x: root.custom ? 169px : 3px;
-                        y: 3px;
-                        width: 164px;
-                        height: 30px;
-                        border-radius: 5px;
-                        background: #2d465f;
+                        x: 0px;
+                        y: 74px;
+                        width: 336px;
+                        height: 112px;
+                        border-radius: 8px;
+                        background: #15171b;
                         border-width: 1px;
-                        border-color: #4a78a3;
-                        animate x { duration: 200ms; easing: cubic-bezier(0.22, 1, 0.36, 1); }
-                    }
-                    SegButton {
-                        x: 3px;
-                        y: 3px;
-                        width: 164px;
-                        track-pill: true;
-                        caption: "Windows ICS";
-                        selected: !root.custom;
-                        disabled: root.sharing || root.busy;
-                        tapped => {
-                            if !root.sharing && !root.busy {
-                                root.custom = false;
-                                root.save-prefs();
-                            }
-                        }
-                    }
-                    SegButton {
-                        x: 169px;
-                        y: 3px;
-                        width: 164px;
-                        track-pill: true;
-                        caption: "Rust router";
-                        selected: root.custom;
-                        opacity: root.mobile ? 0.45 : 1;
-                        disabled: root.sharing || root.busy;
-                        tapped => {
-                            if !root.sharing && !root.busy {
-                                if root.mobile {
-                                    root.open(2);
-                                    root.error = "Choose Wi-Fi Direct for Rust router.";
-                                } else {
-                                    root.custom = true;
+                        border-color: #2a2f39;
+                        sources-list := Flickable {
+                            x: 4px;
+                            y: 4px;
+                            width: 328px;
+                            height: 104px;
+                            content-height: max(self.height, root.sources.length * 34px);
+                            content-width: self.width;
+                            for source[i] in root.sources : SourceRow {
+                                x: 0px;
+                                y: i * 34px;
+                                width: root.sources.length > 3 ? 320px : 328px;
+                                caption: source;
+                                chosen: source == (root.sharing && root.live-source != "" ? root.live-source : root.choice);
+                                locked: root.sharing || root.busy;
+                                pick => {
+                                    root.choice = source;
                                     root.save-prefs();
                                 }
                             }
                         }
+                        if root.sources.length > 3 : Rectangle {
+                            x: parent.width - 6px;
+                            y: 4px - sources-list.content-y * (104px / sources-list.content-height);
+                            width: 3px;
+                            height: 104px * (104px / sources-list.content-height);
+                            background: #5b6575;
+                            border-radius: 2px;
+                        }
                     }
-                }
 
-                if !root.custom : Hint {
-                    x: 0px;
-                    y: 268px;
-                    width: 336px;
-                    height: 70px;
-                    font-size: 12px;
-                    wrap: word-wrap;
-                    color: root.restricted ? #f0959c : #9aa3b0;
-                    text: root.restricted
-                        ? "Domain policy restricts Windows ICS. Use Rust router only on authorized networks."
-                        : root.mobile
-                        ? "Mobile Hotspot uses Windows ICS. Select Wi-Fi Direct in Hotspot settings for Rust router."
-                        : root.sharing
-                        ? root.info
-                        : "Windows manages address leases. Your selection applies when sharing starts.";
-                }
+                    Hint { x: 0px; y: 198px; height: 18px; text: "Routing"; }
+                    Rectangle {
+                        x: 0px;
+                        y: 218px;
+                        width: 336px;
+                        height: 36px;
+                        border-radius: 7px;
+                        background: #15171b;
+                        border-width: 1px;
+                        border-color: #2a2f39;
+                        opacity: root.sharing || root.busy ? 0.82 : 1;
+                        animate opacity { duration: 150ms; easing: ease-out; }
+                        // Sliding pill highlight
+                        Rectangle {
+                            x: root.custom ? 169px : 3px;
+                            y: 3px;
+                            width: 164px;
+                            height: 30px;
+                            border-radius: 5px;
+                            background: #2d465f;
+                            border-width: 1px;
+                            border-color: #4a78a3;
+                            animate x { duration: 200ms; easing: cubic-bezier(0.22, 1, 0.36, 1); }
+                        }
+                        SegButton {
+                            x: 3px;
+                            y: 3px;
+                            width: 164px;
+                            track-pill: true;
+                            caption: "Windows ICS";
+                            selected: !root.custom;
+                            disabled: root.sharing || root.busy;
+                            tapped => {
+                                if !root.sharing && !root.busy {
+                                    root.custom = false;
+                                    root.save-prefs();
+                                }
+                            }
+                        }
+                        SegButton {
+                            x: 169px;
+                            y: 3px;
+                            width: 164px;
+                            track-pill: true;
+                            caption: "Rust router";
+                            selected: root.custom;
+                            opacity: root.mobile ? 0.45 : 1;
+                            disabled: root.sharing || root.busy;
+                            tapped => {
+                                if !root.sharing && !root.busy {
+                                    if root.mobile {
+                                        root.open(2);
+                                        root.error = "Choose Wi-Fi Direct for Rust router.";
+                                    } else {
+                                        root.custom = true;
+                                        root.save-prefs();
+                                    }
+                                }
+                            }
+                        }
+                    }
 
-                if root.custom : Rectangle {
-                    x: 0px;
-                    y: 266px;
-                    width: 336px;
-                    height: 132px;
-                    Hint { x: 0px; y: 0px; height: 18px; font-size: 11.5px; text: "Start"; }
-                    Hint { x: 76px; y: 0px; height: 18px; font-size: 11.5px; text: "End"; }
-                    Hint { x: 152px; y: 0px; height: 18px; font-size: 11.5px; text: "Hours"; }
-                    Hint { x: 228px; y: 0px; height: 18px; font-size: 11.5px; text: "DNS IPv4"; }
-                    Field {
+                    if !root.custom : Hint {
                         x: 0px;
-                        y: 20px;
-                        width: 68px;
-                        value <=> root.first;
-                        edited => {
-                            root.dhcp-error = root.validate-dhcp(root.first, root.last, root.hours, root.dns);
-                            root.save-prefs();
-                        }
-                        accepted => {
-                            root.dhcp-error = root.validate-dhcp(root.first, root.last, root.hours, root.dns);
-                            root.save-prefs();
-                        }
-                    }
-                    Field {
-                        x: 76px;
-                        y: 20px;
-                        width: 68px;
-                        value <=> root.last;
-                        edited => {
-                            root.dhcp-error = root.validate-dhcp(root.first, root.last, root.hours, root.dns);
-                            root.save-prefs();
-                        }
-                        accepted => {
-                            root.dhcp-error = root.validate-dhcp(root.first, root.last, root.hours, root.dns);
-                            root.save-prefs();
-                        }
-                    }
-                    Field {
-                        x: 152px;
-                        y: 20px;
-                        width: 68px;
-                        value <=> root.hours;
-                        edited => {
-                            root.dhcp-error = root.validate-dhcp(root.first, root.last, root.hours, root.dns);
-                            root.save-prefs();
-                        }
-                        accepted => {
-                            root.dhcp-error = root.validate-dhcp(root.first, root.last, root.hours, root.dns);
-                            root.save-prefs();
-                        }
-                    }
-                    Field {
-                        x: 228px;
-                        y: 20px;
-                        width: 108px;
-                        value <=> root.dns;
-                        edited => {
-                            root.dhcp-error = root.validate-dhcp(root.first, root.last, root.hours, root.dns);
-                            root.save-prefs();
-                        }
-                        accepted => {
-                            root.dhcp-error = root.validate-dhcp(root.first, root.last, root.hours, root.dns);
-                            root.save-prefs();
-                        }
-                    }
-                    if root.sharing || root.busy : TouchArea { x: 0px; y: 20px; width: 336px; height: 36px; }
-                    Hint {
-                        x: 0px;
-                        y: 66px;
+                        y: 268px;
                         width: 336px;
                         height: 60px;
                         font-size: 12px;
                         wrap: word-wrap;
-                        color: !root.npcap || root.dhcp-error != "" ? #f0959c : #9aa3b0;
-                        text: !root.npcap
-                            ? "Npcap is not installed. Install Npcap to start the Rust router."
-                            : root.dhcp-error != ""
-                            ? root.dhcp-error
-                            : "Gateway 192.168.213.1 · Rust DHCP & IPv4 NAT. Changes save automatically.";
+                        color: root.restricted ? #f0959c : #9aa3b0;
+                        text: root.restricted
+                            ? "Domain policy restricts Windows ICS. Use Rust router only on authorized networks."
+                            : root.mobile
+                            ? "Mobile Hotspot uses Windows ICS. Select Wi-Fi Direct in Hotspot settings for Rust router."
+                            : root.sharing
+                            ? root.info
+                            : "Windows manages address leases. Your selection applies when sharing starts.";
+                    }
+
+                    if root.custom : Rectangle {
+                        x: 0px;
+                        y: 266px;
+                        width: 336px;
+                        height: 132px;
+                        Hint { x: 0px; y: 0px; height: 18px; font-size: 11.5px; text: "First host"; }
+                        Hint { x: 76px; y: 0px; height: 18px; font-size: 11.5px; text: "Last host"; }
+                        Hint { x: 152px; y: 0px; height: 18px; font-size: 11.5px; text: "Lease (h)"; }
+                        Hint { x: 228px; y: 0px; height: 18px; font-size: 11.5px; text: "DNS IPv4"; }
+                        Field {
+                            x: 0px;
+                            y: 20px;
+                            width: 68px;
+                            value <=> root.first;
+                            edited => {
+                                root.dhcp-error = root.validate-dhcp(root.first, root.last, root.hours, root.dns);
+                                root.save-prefs();
+                            }
+                            accepted => {
+                                root.dhcp-error = root.validate-dhcp(root.first, root.last, root.hours, root.dns);
+                                root.save-prefs();
+                            }
+                        }
+                        Field {
+                            x: 76px;
+                            y: 20px;
+                            width: 68px;
+                            value <=> root.last;
+                            edited => {
+                                root.dhcp-error = root.validate-dhcp(root.first, root.last, root.hours, root.dns);
+                                root.save-prefs();
+                            }
+                            accepted => {
+                                root.dhcp-error = root.validate-dhcp(root.first, root.last, root.hours, root.dns);
+                                root.save-prefs();
+                            }
+                        }
+                        Field {
+                            x: 152px;
+                            y: 20px;
+                            width: 68px;
+                            value <=> root.hours;
+                            edited => {
+                                root.dhcp-error = root.validate-dhcp(root.first, root.last, root.hours, root.dns);
+                                root.save-prefs();
+                            }
+                            accepted => {
+                                root.dhcp-error = root.validate-dhcp(root.first, root.last, root.hours, root.dns);
+                                root.save-prefs();
+                            }
+                        }
+                        Field {
+                            x: 228px;
+                            y: 20px;
+                            width: 108px;
+                            value <=> root.dns;
+                            edited => {
+                                root.dhcp-error = root.validate-dhcp(root.first, root.last, root.hours, root.dns);
+                                root.save-prefs();
+                            }
+                            accepted => {
+                                root.dhcp-error = root.validate-dhcp(root.first, root.last, root.hours, root.dns);
+                                root.save-prefs();
+                            }
+                        }
+                        if root.sharing || root.busy : TouchArea { x: 0px; y: 20px; width: 336px; height: 36px; }
+                        Hint {
+                            x: 0px;
+                            y: 58px;
+                            width: 336px;
+                            height: 48px;
+                            font-size: 12px;
+                            wrap: word-wrap;
+                            color: !root.npcap || root.dhcp-error != "" ? #f0959c : #9aa3b0;
+                            text: !root.npcap
+                                ? "Npcap is not installed. Install Npcap to start the Rust router."
+                                : root.dhcp-error != ""
+                                ? root.dhcp-error
+                                : root.dhcp-provider == "Windows" ? "Windows assigns addresses. HotSoul can relay DNS through the selected adapter." : "Custom DHCP pool · Host numbers 2–254. Windows DHCP uses its own settings.";
+                        }
                     }
                 }
             }
@@ -1744,7 +1813,7 @@ export component Dashboard inherits Window {
                 y: 429px;
                 width: 176px;
                 caption: "Run as administrator";
-                tapped => { if !root.busy { root.elevate(); } }
+                tapped => { if !root.busy { root.elevate(false); } }
             }
             if root.content == 4 && root.password != "" : ActionButton {
                 x: 0px;
@@ -1771,5 +1840,6 @@ export component Dashboard inherits Window {
                 }
             }
         }
+    }
     }
 }

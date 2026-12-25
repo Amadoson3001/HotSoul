@@ -1,4 +1,4 @@
-//! Pure-Rust ISO/IEC 18004 QR Code encoder (Versions 1–6, ECC Level L, Byte mode).
+//! Pure-Rust ISO/IEC 18004 QR Code encoder (Versions 1–9, ECC Level L, Byte mode).
 use slint::{Image, Rgba8Pixel, SharedPixelBuffer};
 
 struct VersionSpec {
@@ -8,10 +8,10 @@ struct VersionSpec {
     data_per_block: usize,
     blocks: usize,
     ec_per_block: usize,
-    align: Option<usize>,
+    aligns: &'static [usize],
 }
 
-const VERSIONS: [VersionSpec; 6] = [
+const VERSIONS: [VersionSpec; 9] = [
     VersionSpec {
         version: 1,
         size: 21,
@@ -19,7 +19,7 @@ const VERSIONS: [VersionSpec; 6] = [
         data_per_block: 19,
         blocks: 1,
         ec_per_block: 7,
-        align: None,
+        aligns: &[],
     },
     VersionSpec {
         version: 2,
@@ -28,7 +28,7 @@ const VERSIONS: [VersionSpec; 6] = [
         data_per_block: 34,
         blocks: 1,
         ec_per_block: 10,
-        align: Some(18),
+        aligns: &[6, 18],
     },
     VersionSpec {
         version: 3,
@@ -37,7 +37,7 @@ const VERSIONS: [VersionSpec; 6] = [
         data_per_block: 55,
         blocks: 1,
         ec_per_block: 15,
-        align: Some(22),
+        aligns: &[6, 22],
     },
     VersionSpec {
         version: 4,
@@ -46,7 +46,7 @@ const VERSIONS: [VersionSpec; 6] = [
         data_per_block: 80,
         blocks: 1,
         ec_per_block: 20,
-        align: Some(26),
+        aligns: &[6, 26],
     },
     VersionSpec {
         version: 5,
@@ -55,7 +55,7 @@ const VERSIONS: [VersionSpec; 6] = [
         data_per_block: 108,
         blocks: 1,
         ec_per_block: 26,
-        align: Some(30),
+        aligns: &[6, 30],
     },
     VersionSpec {
         version: 6,
@@ -64,7 +64,34 @@ const VERSIONS: [VersionSpec; 6] = [
         data_per_block: 68,
         blocks: 2,
         ec_per_block: 18,
-        align: Some(34),
+        aligns: &[6, 34],
+    },
+    VersionSpec {
+        version: 7,
+        size: 45,
+        max_bytes: 154,
+        data_per_block: 78,
+        blocks: 2,
+        ec_per_block: 20,
+        aligns: &[6, 22, 38],
+    },
+    VersionSpec {
+        version: 8,
+        size: 49,
+        max_bytes: 192,
+        data_per_block: 97,
+        blocks: 2,
+        ec_per_block: 24,
+        aligns: &[6, 24, 42],
+    },
+    VersionSpec {
+        version: 9,
+        size: 53,
+        max_bytes: 230,
+        data_per_block: 116,
+        blocks: 2,
+        ec_per_block: 30,
+        aligns: &[6, 26, 46],
     },
 ];
 
@@ -145,6 +172,15 @@ fn format_bits(mask: u8) -> u16 {
         rem = (rem << 1) ^ ((rem >> 9) * 0x537);
     }
     ((data << 10) | rem) ^ 0x5412
+}
+
+fn version_bits(version: usize) -> u32 {
+    let data = version as u32;
+    let mut rem = data;
+    for _ in 0..12 {
+        rem = (rem << 1) ^ ((rem >> 11) * 0x1F25);
+    }
+    (data << 12) | rem
 }
 
 #[derive(Clone)]
@@ -234,6 +270,21 @@ impl Matrix {
         }
         // Always-dark module.
         self.set_func(n - 8, 8, true);
+    }
+
+    fn draw_version(&mut self, version: usize) {
+        if version < 7 {
+            return;
+        }
+        let bits = version_bits(version);
+        let n = self.size;
+        for i in 0..18 {
+            let dark = ((bits >> i) & 1) != 0;
+            let a = n - 11 + (i % 3);
+            let b = i / 3;
+            self.set_func(a, b, dark);
+            self.set_func(b, a, dark);
+        }
     }
 
     fn place_data(&mut self, codewords: &[u8]) {
@@ -355,6 +406,43 @@ impl Matrix {
                 }
             }
         }
+        // Rule 3: Finder-like 1:1:3:1:1 patterns bordered by 4 light modules.
+        const PAT_A: [bool; 11] = [
+            false, false, false, false, true, false, true, true, true, false, true,
+        ];
+        const PAT_B: [bool; 11] = [
+            true, false, true, true, true, false, true, false, false, false, false,
+        ];
+        if n >= 11 {
+            for r in 0..n {
+                for c in 0..=n - 11 {
+                    let mut ma = true;
+                    let mut mb = true;
+                    for k in 0..11 {
+                        let v = self.get(r, c + k);
+                        ma &= v == PAT_A[k];
+                        mb &= v == PAT_B[k];
+                    }
+                    if ma || mb {
+                        score += 40;
+                    }
+                }
+            }
+            for c in 0..n {
+                for r in 0..=n - 11 {
+                    let mut ma = true;
+                    let mut mb = true;
+                    for k in 0..11 {
+                        let v = self.get(r + k, c);
+                        ma &= v == PAT_A[k];
+                        mb &= v == PAT_B[k];
+                    }
+                    if ma || mb {
+                        score += 40;
+                    }
+                }
+            }
+        }
         // Rule 4: balance of dark vs light modules.
         let total = (n * n) as u32;
         let pct = dark_count * 100 / total;
@@ -424,9 +512,16 @@ pub fn encode(data: &[u8]) -> Option<Matrix> {
     base.draw_finder(0, spec.size - 7);
     base.draw_finder(spec.size - 7, 0);
     base.draw_timing();
-    if let Some(pos) = spec.align {
-        base.draw_alignment(pos, pos);
+    let max_idx = spec.aligns.len().saturating_sub(1);
+    for (i, &r) in spec.aligns.iter().enumerate() {
+        for (j, &c) in spec.aligns.iter().enumerate() {
+            if (i == 0 && j == 0) || (i == 0 && j == max_idx) || (i == max_idx && j == 0) {
+                continue;
+            }
+            base.draw_alignment(r, c);
+        }
     }
+    base.draw_version(spec.version);
     // Reserve format areas before placing data.
     base.draw_format(0);
     base.place_data(&interleaved);
@@ -519,5 +614,17 @@ mod tests {
         let img = wifi_qr_image("HotSoul", "password123", 180);
         assert!(img.size().width >= 100);
         assert_eq!(img.size().width, img.size().height);
+    }
+
+    #[test]
+    fn encodes_worst_case_escaped_wifi_payload_v9() {
+        let ssid = ";".repeat(32);
+        let pass = r"\".repeat(63);
+        let payload = wifi_payload(&ssid, &pass);
+        assert!(payload.len() > 200 && payload.len() <= 230);
+        let matrix = encode(payload.as_bytes()).expect("must encode worst-case V9 payload");
+        assert_eq!(matrix.size, 53);
+        let img = wifi_qr_image(&ssid, &pass, 180);
+        assert!(img.size().width >= 100);
     }
 }

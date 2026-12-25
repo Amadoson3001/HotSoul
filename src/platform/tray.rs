@@ -16,8 +16,8 @@ use windows_sys::{
 };
 
 struct TrayIcons {
-    idle: HICON,
-    active: HICON,
+    idle: (HICON, bool),
+    active: (HICON, bool),
 }
 
 thread_local! {
@@ -28,7 +28,12 @@ thread_local! {
 
 const EVENT: u32 = WM_APP + 18;
 
-fn make_tray_icon(active: bool) -> HICON {
+fn taskbar_created_msg() -> u32 {
+    static MSG: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *MSG.get_or_init(|| unsafe { RegisterWindowMessageW(w!("TaskbarCreated")) })
+}
+
+fn make_tray_icon(active: bool) -> (HICON, bool) {
     let s = unsafe { GetSystemMetrics(SM_CXSMICON) }.clamp(16, 48);
     let scale = s as f32 / 16.0;
     unsafe {
@@ -42,7 +47,7 @@ fn make_tray_icon(active: bool) -> HICON {
         let mut bits = null_mut();
         let color = CreateDIBSection(null_mut(), &bmi, DIB_RGB_COLORS, &mut bits, null_mut(), 0);
         if color.is_null() || bits.is_null() {
-            return LoadIconW(null_mut(), IDI_APPLICATION);
+            return (LoadIconW(null_mut(), IDI_APPLICATION), false);
         }
         let px = std::slice::from_raw_parts_mut(bits.cast::<u8>(), (s * s * 4) as usize);
         let (cr, cg, cb): (u8, u8, u8) = if active {
@@ -116,9 +121,9 @@ fn make_tray_icon(active: bool) -> HICON {
         }
         DeleteObject(color);
         if hicon.is_null() {
-            LoadIconW(null_mut(), IDI_APPLICATION)
+            (LoadIconW(null_mut(), IDI_APPLICATION), false)
         } else {
-            hicon
+            (hicon, true)
         }
     }
 }
@@ -201,6 +206,7 @@ unsafe extern "system" fn callback(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -
                             null_mut(),
                         );
                         DestroyMenu(menu);
+                        PostMessageW(hwnd, WM_NULL, 0, 0);
                         match selected {
                             1 => restore(),
                             2 => {
@@ -246,7 +252,7 @@ unsafe extern "system" fn callback(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -
             }
             return 0;
         }
-        if msg >= 0xc000 && msg == RegisterWindowMessageW(w!("TaskbarCreated")) {
+        if msg >= 0xc000 && msg == taskbar_created_msg() {
             Shell_NotifyIconW(NIM_ADD, &icon_data(hwnd, ACTIVE.get()));
             return 0;
         }
@@ -293,11 +299,15 @@ impl Tray {
                 idle: make_tray_icon(false),
                 active: make_tray_icon(true),
             };
-            ICONS.set((icons.idle, icons.active));
+            ICONS.set((icons.idle.0, icons.active.0));
             ACTIVE.set(false);
             if Shell_NotifyIconW(NIM_ADD, &icon_data(hwnd, false)) == 0 {
-                DestroyIcon(icons.idle);
-                DestroyIcon(icons.active);
+                if icons.idle.1 && !icons.idle.0.is_null() {
+                    DestroyIcon(icons.idle.0);
+                }
+                if icons.active.1 && !icons.active.0.is_null() {
+                    DestroyIcon(icons.active.0);
+                }
                 ICONS.set((null_mut(), null_mut()));
                 DestroyWindow(hwnd);
                 return None;
@@ -374,11 +384,11 @@ impl Drop for Tray {
         unsafe {
             Shell_NotifyIconW(NIM_DELETE, &icon_data(self.hwnd, ACTIVE.get()));
             DestroyWindow(self.hwnd);
-            if !self.icons.idle.is_null() {
-                DestroyIcon(self.icons.idle);
+            if self.icons.idle.1 && !self.icons.idle.0.is_null() {
+                DestroyIcon(self.icons.idle.0);
             }
-            if !self.icons.active.is_null() {
-                DestroyIcon(self.icons.active);
+            if self.icons.active.1 && !self.icons.active.0.is_null() {
+                DestroyIcon(self.icons.active.0);
             }
         }
         ICONS.set((null_mut(), null_mut()));

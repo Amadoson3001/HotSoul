@@ -39,7 +39,7 @@ The build writes one executable to `dist\HotSoul.exe`. Exit the running copy fro
 
 1. Connect the PC to a network you have permission to share. Ethernet is a good first test.
 2. In **Hotspot settings**, enter a network name and a unique password. Choose a technology, start with **Auto** for the band and click **Save**.
-3. In **Internet & DHCP**, select the internet source and routing mode. Use **Run as administrator** for live sharing.
+3. In **Network → Settings**, select the internet source and routing mode. Use **Run as administrator** for live sharing.
 4. Turn on the dashboard switch. Connect a phone, turn off cellular data and open an HTTPS page to check the connection.
 
 Closing the window during sharing keeps HotSoul in the system tray. Use the dashboard switch to stop sharing or choose **Stop HotSoul and exit** from the tray menu.

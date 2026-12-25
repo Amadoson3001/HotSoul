@@ -7,23 +7,29 @@
 | Setting | What it controls |
 | --- | --- |
 | **Hotspot settings → Hotspot technology** | How the PC creates the Wi-Fi network phones join |
-| **Internet & DHCP → Share internet from** | Which Ethernet, VPN or other available connection carries internet traffic |
-| **Internet & DHCP → Sharing mode** | Which service assigns addresses and routes traffic |
+| **Network → Settings → Share internet from** | Which Ethernet, VPN or other available connection carries internet traffic |
+| **Network → Settings → Routing** | Which service assigns addresses and routes traffic |
 
 Stop sharing before changing settings. **Mobile Hotspot** uses Windows tethering and Windows Internet Connection Sharing (ICS). Saving it switches the sharing mode to Windows ICS. Choose **Wi-Fi Direct** to use either Windows ICS or the experimental Rust router. A missing internet profile or a Windows policy can prevent ICS from starting.
 
+## Read the network overview
+
+**Network → Overview** shows the internet adapter and the hotspot LAN separately. The default gateway belongs to the selected upstream adapter. A VPN may use specific routes and show **No default route**. **On-link** means the route has no separate next hop.
+
+For a connected phone, compare its Wi-Fi gateway with **Gateway IPv4** under **Hotspot LAN**. Check the active DHCP server here before changing the custom pool. **Hotspot on** means the radio is sharing. It does not verify internet access.
+
 ## Set up the Rust router
 
-Select Wi-Fi Direct, then choose **Rust router** in Internet & DHCP. HotSoul needs administrator access and a separate [Npcap installation](https://npcap.com/#download).
+Select Wi-Fi Direct, then choose **Rust router** in Network → Settings. HotSoul needs administrator access and a separate [Npcap installation](https://npcap.com/#download).
 
 | Field | Default | Meaning |
 | --- | --- | --- |
-| Start | `100` | First address, `192.168.213.100` |
-| End | `180` | Last address, `192.168.213.180` |
+| Start | `100` | First host number in the custom pool |
+| End | `180` | Last host number in the custom pool |
 | Hours | `12` | Lease duration, from 1 to 168 hours |
 | DNS IPv4 | `1.1.1.1` | Reachable DNS server advertised to clients |
 
-Choose host numbers from 2 through 254, with the start at or below the end. The gateway is fixed at `192.168.213.1/24`. The router refuses to use an overlapping subnet. A VPN may require its own DNS server. Check the phone’s public exit IP before assuming its traffic follows the VPN.
+Choose host numbers from 2 through 254, with the start at or below the end. HotSoul reuses the private /24 gateway on the Wi-Fi Direct interface when available and otherwise adds `192.168.213.1/24`. The dashboard shows the active gateway. If Windows DHCP is selected, Windows controls the pool and lease duration. When Windows has no DNS listener on the gateway, HotSoul relays gateway DNS requests to the configured IPv4 resolver. The router refuses to use an overlapping subnet. A VPN may require its own DNS server. Check the phone’s public exit IP before assuming its traffic follows the VPN.
 
 ## Pick a band
 
