@@ -21,6 +21,13 @@ slint = { version = "1", default-features = false, features = [
     "std",
 ] }
 
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+strip = "symbols"
+panic = "abort"
+
 [profile.dev]
 debug = 0
 

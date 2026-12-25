@@ -1,4 +1,5 @@
 use super::rules::Rule;
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::{collections::HashMap, net::Ipv4Addr, time::Duration};
 use windows::{
     Networking::{
@@ -11,6 +12,15 @@ use windows::{
     Win32::System::WinRT::{RO_INIT_MULTITHREADED, RoInitialize},
     core::HSTRING,
 };
+
+pub static CANCEL_START: AtomicBool = AtomicBool::new(false);
+pub static HOTSPOT_INDEX: AtomicU32 = AtomicU32::new(0);
+
+#[inline]
+pub(super) fn cancelled() -> bool {
+    CANCEL_START.load(Ordering::Acquire)
+}
+
 pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 // Per-worker progress keeps WinRT objects on their original thread.
 thread_local! {
@@ -93,6 +103,8 @@ pub struct Device {
     pub mac: String,
     pub ip: String,
     pub rate: i32,
+    pub name: String,
+    pub speed: String,
 }
 pub struct Snapshot {
     pub radio: String,
@@ -177,12 +189,15 @@ impl Engine {
             for client in m.GetTetheringClients()? {
                 let mac = client.MacAddress()?.to_string();
                 let mut addr = None;
+                let mut host_name = String::new();
                 for host in client.HostNames()? {
-                    if let Ok(ip) = host.RawName()?.to_string().parse::<Ipv4Addr>() {
-                        if ip.is_private() {
+                    let raw = host.RawName()?.to_string();
+                    if let Ok(ip) = raw.parse::<Ipv4Addr>() {
+                        if ip.is_private() && addr.is_none() {
                             addr = Some(ip);
-                            break;
                         }
+                    } else if host_name.is_empty() && !raw.contains(':') && raw.len() <= 32 {
+                        host_name = raw;
                     }
                 }
                 if addr.is_none() {
@@ -197,6 +212,8 @@ impl Engine {
                     mac,
                     ip: addr.map(|x| x.to_string()).unwrap_or_default(),
                     rate,
+                    name: host_name,
+                    speed: String::new(),
                 });
             }
         }
@@ -236,8 +253,14 @@ impl Engine {
         let radio = self
             .direct
             .as_ref()
-            .map(|d| super::radio::describe(d.index))
-            .unwrap_or_default();
+            .map(|d| {
+                HOTSPOT_INDEX.store(d.index, Ordering::Release);
+                super::radio::describe(d.index)
+            })
+            .unwrap_or_else(|| {
+                HOTSPOT_INDEX.store(0, Ordering::Release);
+                String::new()
+            });
         Ok(Snapshot {
             radio,
             source,
@@ -569,6 +592,7 @@ pub fn bind(
         if let Ok(path) = std::env::current_exe() {
             let file: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
             let u = w.unwrap();
+            u.invoke_save_prefs();
             let mut args = format!(" --direct-band={}", u.get_target_band());
             if u.get_keep_band() {
                 args.push_str(" --keep-band");
@@ -668,16 +692,18 @@ pub fn bind(
                 ui.set_note("Use Run as administrator for rules.".into());
                 return;
             }
-            let note = match &cmd {
-                Command::Power(false) | Command::StopHoldingBand(_) => "Stopping hotspot…",
-                Command::Start(_, _, _, true) => "Starting Mobile Hotspot…",
-                Command::Start(_, _, 3, _) => "Checking compatible channels…",
-                Command::Start(_, _, 0, _) => "Starting Wi-Fi Direct…",
-                Command::Start(..) => "Preparing the Wi-Fi adapter…",
-                Command::Save(..) => "Saving hotspot settings…",
-                _ => "Applying device policy…",
+            let (pending_action, note) = match &cmd {
+                Command::Power(false) | Command::StopHoldingBand(_) => (2, "Stopping hotspot…"),
+                Command::Start(_, _, _, true) => (1, "Starting Mobile Hotspot…"),
+                Command::Start(_, _, 3, _) => (1, "Checking compatible channels…"),
+                Command::Start(_, _, 0, _) => (1, "Starting Wi-Fi Direct…"),
+                Command::Start(..) => (1, "Preparing the Wi-Fi adapter…"),
+                Command::Save(..) => (0, "Saving hotspot settings…"),
+                _ => (0, "Applying device policy…"),
             };
             if tx.send(cmd).is_ok() {
+                CANCEL_START.store(false, Ordering::Release);
+                ui.set_pending_action(pending_action);
                 ui.set_busy(true);
                 ui.set_note(note.into());
             } else {
@@ -761,6 +787,7 @@ pub fn bind(
         })
         .flatten();
     if startup.is_some() {
+        ui.set_pending_action(1);
         ui.set_busy(true);
         ui.set_note("Starting hotspot…".into());
     }
@@ -779,14 +806,38 @@ pub fn bind(
         let mut engine = None;
         let mut command = startup;
         let mut sources = vec![];
-        let mut previous = vec![];
         let mut last_failure_logged = false;
+        let mut idle_ticks: u64 = 0;
+        let mut env_pending = false;
+        let mut npcap_cached = false;
+        let mut restricted_cached = false;
+        #[derive(Default, PartialEq)]
+        struct LastUiState {
+            held: bool,
+            restricted: bool,
+            npcap: bool,
+            direct: bool,
+            radio: String,
+            live_source: String,
+            info: String,
+            sharing: bool,
+            ssid: String,
+            password: String,
+            band: i32,
+            ready: bool,
+            clients: Vec<Device>,
+        }
+        let mut last_ui: Option<LastUiState> = None;
         let mut session_log = std::env::args()
             .any(|a| a == "--share-test")
             .then(|| crate::diagnostics::new_log("session.log"))
             .flatten();
         loop {
             let action = command.is_some();
+            let first_tick = last_ui.is_none();
+            let defer_env = first_tick && !action;
+            let check_env = env_pending || action || (!defer_env && idle_ticks % 3 == 0);
+            env_pending = false;
             STOPPING.set(matches!(
                 command,
                 Some(Command::Power(false) | Command::StopHoldingBand(_))
@@ -800,10 +851,14 @@ pub fn bind(
             }
             // Stop has no policy or driver prerequisites. Read these after
             // releasing the session so Windows profile discovery cannot delay it.
+            // On startup, defer adapter/policy enumeration until right after the
+            // first hotspot snapshot so the toggle and settings become ready fast.
             let mut update = None;
-            if engine.is_none()
-                || !STOPPING.get()
-                    && (action || engine.as_ref().is_some_and(|e: &Engine| e.held.is_some()))
+            if !defer_env
+                && (engine.is_none()
+                    || (!STOPPING.get()
+                        && (check_env
+                            || engine.as_ref().is_some_and(|e: &Engine| e.held.is_some()))))
             {
                 let adapters = super::adapter::sources();
                 if adapters != sources || sources.is_empty() {
@@ -852,18 +907,86 @@ pub fn bind(
                 });
             }
             STOPPING.set(false);
-            let npcap = super::port::installed();
-            let restricted = initialized && super::adapter::restricted();
+            if !defer_env && (!npcap_cached || action) {
+                npcap_cached = super::port::installed();
+            }
+            let npcap = npcap_cached;
+            if !defer_env && check_env {
+                restricted_cached = initialized && super::adapter::restricted();
+            }
+            let restricted = restricted_cached;
+            let held = engine.as_ref().is_some_and(|e| e.held.is_some());
             let devices = state
                 .as_ref()
                 .map(|s| s.devices.clone())
                 .unwrap_or_default();
-            let changed = previous != devices;
-            previous = devices;
-            let held = engine.as_ref().is_some_and(|e| e.held.is_some());
-            if !active && !action && !held {
-                engine = None;
-            }
+            let next_ui = if mobile_pending {
+                LastUiState {
+                    held,
+                    restricted,
+                    npcap,
+                    direct: false,
+                    radio: last_ui
+                        .as_ref()
+                        .map(|u| u.radio.clone())
+                        .unwrap_or_default(),
+                    live_source: last_ui
+                        .as_ref()
+                        .map(|u| u.live_source.clone())
+                        .unwrap_or_default(),
+                    info: last_ui.as_ref().map(|u| u.info.clone()).unwrap_or_default(),
+                    sharing: true,
+                    ssid: last_ui.as_ref().map(|u| u.ssid.clone()).unwrap_or_default(),
+                    password: last_ui
+                        .as_ref()
+                        .map(|u| u.password.clone())
+                        .unwrap_or_default(),
+                    band: last_ui.as_ref().map(|u| u.band).unwrap_or(0),
+                    ready: true,
+                    clients: devices,
+                }
+            } else if let Some(s) = &state {
+                LastUiState {
+                    held,
+                    restricted,
+                    npcap,
+                    direct: s.direct,
+                    radio: s.radio.clone(),
+                    live_source: s.source.clone(),
+                    info: s.details.clone(),
+                    sharing: s.on,
+                    ssid: s.name.clone(),
+                    password: s.pass.clone(),
+                    band: if (0..=2).contains(&s.band) { s.band } else { 0 },
+                    ready: s.ready,
+                    clients: devices,
+                }
+            } else {
+                LastUiState {
+                    held,
+                    restricted,
+                    npcap,
+                    direct: last_ui.as_ref().is_some_and(|u| u.direct),
+                    radio: last_ui
+                        .as_ref()
+                        .map(|u| u.radio.clone())
+                        .unwrap_or_default(),
+                    live_source: last_ui
+                        .as_ref()
+                        .map(|u| u.live_source.clone())
+                        .unwrap_or_default(),
+                    info: last_ui.as_ref().map(|u| u.info.clone()).unwrap_or_default(),
+                    sharing: false,
+                    ssid: "Unavailable".into(),
+                    password: String::new(),
+                    band: last_ui.as_ref().map(|u| u.band).unwrap_or(0),
+                    ready: false,
+                    clients: devices,
+                }
+            };
+            let ui_differs = last_ui.as_ref() != Some(&next_ui);
+            let should_push =
+                first_tick || action || problem.is_some() || update.is_some() || ui_differs;
             if (action || problem.is_some() && !last_failure_logged)
                 && let Some(f) = session_log.as_mut()
             {
@@ -877,97 +1000,197 @@ pub fn bind(
                 }
             }
             last_failure_logged = problem.is_some();
-            if weak
-                .upgrade_in_event_loop(move |ui| {
-                    ui.set_held(held);
-                    ui.set_restricted(restricted);
-                    ui.set_npcap(npcap);
-                    if let Some(names) = update {
-                        let mut list = vec![slint::SharedString::from("Automatic")];
-                        list.extend(names.into_iter().map(slint::SharedString::from));
-                        ui.set_sources(ModelRc::from(list.as_slice()));
-                    }
-                    if action {
-                        ui.set_restoring(false);
-                        ui.set_busy(false);
-                    }
-                    let ok = problem.is_none();
-                    if let Some(error) = problem {
-                        ui.set_note(error.into());
-                        if !active && !ui.window().is_visible() {
-                            let _ = ui.show();
+            if should_push {
+                let prev_held = last_ui.as_ref().map(|u| u.held);
+                let prev_restricted = last_ui.as_ref().map(|u| u.restricted);
+                let prev_npcap = last_ui.as_ref().map(|u| u.npcap);
+                let prev_direct = last_ui.as_ref().map(|u| u.direct);
+                let prev_radio = last_ui.as_ref().map(|u| u.radio.clone());
+                let prev_live_source = last_ui.as_ref().map(|u| u.live_source.clone());
+                let prev_info = last_ui.as_ref().map(|u| u.info.clone());
+                let prev_sharing = last_ui.as_ref().map(|u| u.sharing);
+                let prev_ssid = last_ui.as_ref().map(|u| u.ssid.clone());
+                let prev_password = last_ui.as_ref().map(|u| u.password.clone());
+                let prev_band = last_ui.as_ref().map(|u| u.band);
+                let prev_ready = last_ui.as_ref().map(|u| u.ready);
+                let clients_changed = last_ui
+                    .as_ref()
+                    .is_none_or(|u| u.clients != next_ui.clients);
+                let push_held = prev_held != Some(next_ui.held);
+                let push_restricted = prev_restricted != Some(next_ui.restricted);
+                let push_npcap = prev_npcap != Some(next_ui.npcap);
+                let push_direct = prev_direct != Some(next_ui.direct);
+                let push_radio = prev_radio.as_deref() != Some(next_ui.radio.as_str());
+                let push_live_source =
+                    prev_live_source.as_deref() != Some(next_ui.live_source.as_str());
+                let push_info = prev_info.as_deref() != Some(next_ui.info.as_str());
+                let push_sharing = prev_sharing != Some(next_ui.sharing);
+                let push_ssid = prev_ssid.as_deref() != Some(next_ui.ssid.as_str());
+                let push_password = prev_password.as_deref() != Some(next_ui.password.as_str());
+                let push_band = prev_band != Some(next_ui.band);
+                let push_ready = prev_ready != Some(next_ui.ready);
+
+                let held_v = next_ui.held;
+                let restricted_v = next_ui.restricted;
+                let npcap_v = next_ui.npcap;
+                let direct_v = next_ui.direct;
+                let radio_v = next_ui.radio.clone();
+                let live_source_v = next_ui.live_source.clone();
+                let info_v = next_ui.info.clone();
+                let sharing_v = next_ui.sharing;
+                let ssid_v = next_ui.ssid.clone();
+                let password_v = next_ui.password.clone();
+                let band_v = next_ui.band;
+                let ready_v = next_ui.ready;
+                let clients_v = if clients_changed {
+                    Some(next_ui.clients.clone())
+                } else {
+                    None
+                };
+                let ok = problem.is_none();
+                let set_note_status = action || prev_sharing != Some(sharing_v) || first_tick;
+
+                last_ui = Some(next_ui);
+                if weak
+                    .upgrade_in_event_loop(move |ui| {
+                        if push_held {
+                            ui.set_held(held_v);
                         }
-                    } else if action
-                        || active != ui.get_sharing()
-                        || ui.get_note().starts_with("Reading")
-                    {
-                        ui.set_note(if active { "Sharing enabled" } else { "Ready" }.into());
-                    }
-                    if changed {
-                        let list: Vec<crate::Client> = state
-                            .as_ref()
-                            .into_iter()
-                            .flat_map(|s| s.devices.iter())
-                            .map(|d| crate::Client {
-                                ip: d.ip.as_str().into(),
-                                mac: d.mac.as_str().into(),
-                                rate: d.rate,
-                            })
-                            .collect();
-                        if !list.iter().any(|d| d.mac == ui.get_selected()) {
-                            ui.set_selected("".into());
+                        if push_restricted {
+                            ui.set_restricted(restricted_v);
                         }
-                        ui.set_clients(ModelRc::from(list.as_slice()));
-                    }
-                    if mobile_pending {
-                        ui.set_sharing(true);
-                        ui.set_direct(false);
-                        ui.set_ready(true);
-                        return;
-                    }
-                    if state.is_none() {
-                        ui.set_sharing(false);
-                        ui.set_password("".into());
-                        ui.set_ssid("Unavailable".into());
-                    }
-                    ui.set_ready(state.as_ref().is_some_and(|s| s.ready));
-                    if let Some(s) = state {
-                        ui.set_direct(s.direct);
-                        ui.set_radio(s.radio.into());
-                        ui.set_live_source(s.source.into());
-                        ui.set_info(s.details.into());
-                        ui.set_sharing(s.on);
-                        ui.set_ssid(s.name.into());
-                        ui.set_password(s.pass.into());
-                        ui.set_band(if (0..=2).contains(&s.band) { s.band } else { 0 });
-                        if let Some((n, mobile, keep)) = saved_band
-                            && ok
-                        {
-                            ui.set_target_band(n);
-                            ui.set_mobile(mobile);
-                            ui.set_keep_band(keep);
-                            if mobile {
-                                ui.set_custom(false);
+                        if push_npcap {
+                            ui.set_npcap(npcap_v);
+                        }
+                        if let Some(names) = update {
+                            let mut list = vec![slint::SharedString::from("Automatic")];
+                            list.extend(names.into_iter().map(slint::SharedString::from));
+                            ui.set_sources(ModelRc::from(list.as_slice()));
+                        }
+                        if action {
+                            ui.set_restoring(false);
+                            ui.set_busy(false);
+                        }
+                        if let Some(error) = problem {
+                            ui.set_note(error.into());
+                            if !active && !ui.window().is_visible() {
+                                let _ = ui.show();
                             }
-                            if ui.get_page() == 2 {
-                                ui.invoke_open(0);
+                        } else if set_note_status {
+                            let msg = if saved_band.is_some() && ok {
+                                "Settings saved"
+                            } else if active {
+                                "Sharing enabled"
+                            } else {
+                                "Ready"
+                            };
+                            ui.set_note(msg.into());
+                        }
+                        if let Some(devices) = clients_v {
+                            let list: Vec<crate::Client> = devices
+                                .iter()
+                                .map(|d| crate::Client {
+                                    ip: d.ip.as_str().into(),
+                                    mac: d.mac.as_str().into(),
+                                    rate: d.rate,
+                                    name: d.name.as_str().into(),
+                                    speed: d.speed.as_str().into(),
+                                })
+                                .collect();
+                            if !list.iter().any(|d| d.mac == ui.get_selected()) {
+                                ui.set_selected("".into());
+                            }
+                            ui.set_clients(ModelRc::from(list.as_slice()));
+                        }
+                        if mobile_pending {
+                            if push_sharing {
+                                ui.set_sharing(true);
+                            }
+                            if push_direct {
+                                ui.set_direct(false);
+                            }
+                            if push_ready {
+                                ui.set_ready(true);
+                            }
+                            return;
+                        }
+                        if push_ready {
+                            ui.set_ready(ready_v);
+                        }
+                        if push_sharing {
+                            ui.set_sharing(sharing_v);
+                        }
+                        if push_ssid {
+                            ui.set_ssid(ssid_v.into());
+                            if state.is_some() {
+                                ui.invoke_save_prefs();
                             }
                         }
-                    }
-                })
-                .is_err()
-            {
-                break;
-            }
-            command = match rx.recv_timeout(Duration::from_secs(if active { 2 } else { 5 })) {
-                Ok(Command::Quit) => {
-                    timing("Exit requested");
+                        if push_password {
+                            ui.set_password(password_v.into());
+                        }
+                        if state.is_some() {
+                            if push_direct {
+                                ui.set_direct(direct_v);
+                            }
+                            if push_radio {
+                                ui.set_radio(radio_v.into());
+                            }
+                            if push_live_source {
+                                ui.set_live_source(live_source_v.into());
+                            }
+                            if push_info {
+                                ui.set_info(info_v.into());
+                            }
+                            if push_band {
+                                ui.set_band(band_v);
+                            }
+                            if let Some((n, mobile, keep)) = saved_band
+                                && ok
+                            {
+                                ui.set_target_band(n);
+                                ui.set_mobile(mobile);
+                                ui.set_keep_band(keep);
+                                if mobile {
+                                    ui.set_custom(false);
+                                }
+                                ui.invoke_save_prefs();
+                                if ui.get_page() == 2 {
+                                    ui.invoke_open(0);
+                                }
+                            }
+                        }
+                    })
+                    .is_err()
+                {
                     break;
                 }
-                Ok(c) => Some(c),
-                Err(RecvTimeoutError::Timeout) => None,
-                Err(_) => break,
-            };
+            }
+            if !action {
+                idle_ticks = idle_ticks.wrapping_add(1);
+            }
+            if defer_env {
+                env_pending = true;
+                command = match rx.try_recv() {
+                    Ok(Command::Quit) => {
+                        timing("Exit requested");
+                        break;
+                    }
+                    Ok(c) => Some(c),
+                    Err(std::sync::mpsc::TryRecvError::Empty) => None,
+                    Err(_) => break,
+                };
+            } else {
+                command = match rx.recv_timeout(Duration::from_secs(if active { 2 } else { 15 })) {
+                    Ok(Command::Quit) => {
+                        timing("Exit requested");
+                        break;
+                    }
+                    Ok(c) => Some(c),
+                    Err(RecvTimeoutError::Timeout) => None,
+                    Err(_) => break,
+                };
+            }
         }
         if let Some(e) = engine.as_mut()
             && e.mobile_source.is_some()

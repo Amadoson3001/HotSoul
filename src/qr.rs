@@ -1,0 +1,523 @@
+//! Pure-Rust ISO/IEC 18004 QR Code encoder (Versions 1–6, ECC Level L, Byte mode).
+use slint::{Image, Rgba8Pixel, SharedPixelBuffer};
+
+struct VersionSpec {
+    version: usize,
+    size: usize,
+    max_bytes: usize,
+    data_per_block: usize,
+    blocks: usize,
+    ec_per_block: usize,
+    align: Option<usize>,
+}
+
+const VERSIONS: [VersionSpec; 6] = [
+    VersionSpec {
+        version: 1,
+        size: 21,
+        max_bytes: 17,
+        data_per_block: 19,
+        blocks: 1,
+        ec_per_block: 7,
+        align: None,
+    },
+    VersionSpec {
+        version: 2,
+        size: 25,
+        max_bytes: 32,
+        data_per_block: 34,
+        blocks: 1,
+        ec_per_block: 10,
+        align: Some(18),
+    },
+    VersionSpec {
+        version: 3,
+        size: 29,
+        max_bytes: 53,
+        data_per_block: 55,
+        blocks: 1,
+        ec_per_block: 15,
+        align: Some(22),
+    },
+    VersionSpec {
+        version: 4,
+        size: 33,
+        max_bytes: 78,
+        data_per_block: 80,
+        blocks: 1,
+        ec_per_block: 20,
+        align: Some(26),
+    },
+    VersionSpec {
+        version: 5,
+        size: 37,
+        max_bytes: 106,
+        data_per_block: 108,
+        blocks: 1,
+        ec_per_block: 26,
+        align: Some(30),
+    },
+    VersionSpec {
+        version: 6,
+        size: 41,
+        max_bytes: 134,
+        data_per_block: 68,
+        blocks: 2,
+        ec_per_block: 18,
+        align: Some(34),
+    },
+];
+
+pub fn escape_wifi(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        if matches!(c, '\\' | ';' | ',' | ':' | '"') {
+            out.push('\\');
+        }
+        out.push(c);
+    }
+    out
+}
+
+pub fn wifi_payload(ssid: &str, password: &str) -> String {
+    if password.is_empty() {
+        format!("WIFI:T:nopass;S:{};;", escape_wifi(ssid))
+    } else {
+        format!(
+            "WIFI:T:WPA;S:{};P:{};;",
+            escape_wifi(ssid),
+            escape_wifi(password)
+        )
+    }
+}
+
+fn gf_mul(mut a: u8, mut b: u8) -> u8 {
+    let mut p = 0u8;
+    for _ in 0..8 {
+        if b & 1 != 0 {
+            p ^= a;
+        }
+        let hi = a & 0x80 != 0;
+        a <<= 1;
+        if hi {
+            a ^= 0x1D;
+        }
+        b >>= 1;
+    }
+    p
+}
+
+fn rs_generator(degree: usize) -> Vec<u8> {
+    let mut g = vec![0u8; degree];
+    g[degree - 1] = 1;
+    let mut root = 1u8;
+    for _ in 0..degree {
+        for j in 0..degree {
+            g[j] = gf_mul(g[j], root);
+            if j + 1 < degree {
+                g[j] ^= g[j + 1];
+            }
+        }
+        root = gf_mul(root, 2);
+    }
+    g
+}
+
+fn rs_remainder(data: &[u8], degree: usize) -> Vec<u8> {
+    let poly = rs_generator(degree);
+    let mut rem = vec![0u8; degree];
+    for &b in data {
+        let factor = b ^ rem[0];
+        rem.rotate_left(1);
+        rem[degree - 1] = 0;
+        for (r, &g) in rem.iter_mut().zip(poly.iter()) {
+            *r ^= gf_mul(g, factor);
+        }
+    }
+    rem
+}
+
+fn format_bits(mask: u8) -> u16 {
+    // ECC Level L = 0b01
+    let data = ((0b01u16) << 3) | (mask as u16 & 0b111);
+    let mut rem = data;
+    for _ in 0..10 {
+        rem = (rem << 1) ^ ((rem >> 9) * 0x537);
+    }
+    ((data << 10) | rem) ^ 0x5412
+}
+
+#[derive(Clone)]
+pub struct Matrix {
+    pub size: usize,
+    modules: Vec<bool>,
+    reserved: Vec<bool>,
+}
+
+impl Matrix {
+    fn new(size: usize) -> Self {
+        Self {
+            size,
+            modules: vec![false; size * size],
+            reserved: vec![false; size * size],
+        }
+    }
+
+    pub fn get(&self, r: usize, c: usize) -> bool {
+        self.modules[r * self.size + c]
+    }
+
+    fn set_func(&mut self, r: usize, c: usize, dark: bool) {
+        let i = r * self.size + c;
+        self.modules[i] = dark;
+        self.reserved[i] = true;
+    }
+
+    fn draw_finder(&mut self, top: usize, left: usize) {
+        let n = self.size as isize;
+        for dy in -1..=7 {
+            for dx in -1..=7 {
+                let y = top as isize + dy;
+                let x = left as isize + dx;
+                if y < 0 || x < 0 || y >= n || x >= n {
+                    continue;
+                }
+                let in_outer = (0..=6).contains(&dy) && (0..=6).contains(&dx);
+                let dark = in_outer
+                    && (dy == 0
+                        || dy == 6
+                        || dx == 0
+                        || dx == 6
+                        || ((2..=4).contains(&dy) && (2..=4).contains(&dx)));
+                self.set_func(y as usize, x as usize, dark);
+            }
+        }
+    }
+
+    fn draw_alignment(&mut self, cy: usize, cx: usize) {
+        for dy in -2i32..=2 {
+            for dx in -2i32..=2 {
+                let d = dy.abs().max(dx.abs());
+                self.set_func((cy as i32 + dy) as usize, (cx as i32 + dx) as usize, d != 1);
+            }
+        }
+    }
+
+    fn draw_timing(&mut self) {
+        for i in 8..self.size - 8 {
+            let dark = i % 2 == 0;
+            self.set_func(6, i, dark);
+            self.set_func(i, 6, dark);
+        }
+    }
+
+    fn draw_format(&mut self, mask: u8) {
+        let bits = format_bits(mask);
+        let n = self.size;
+        let bit = |i: usize| ((bits >> i) & 1) != 0;
+        // Copy 1 around top-left finder: MSB (14) at (8,0) .. LSB (0) at (0,8).
+        for i in 0..=5 {
+            self.set_func(8, i, bit(14 - i));
+        }
+        self.set_func(8, 7, bit(8));
+        self.set_func(8, 8, bit(7));
+        self.set_func(7, 8, bit(6));
+        for i in 0..=5 {
+            self.set_func(5 - i, 8, bit(5 - i));
+        }
+        // Copy 2: bottom-left vertical & top-right horizontal.
+        for i in 0..=6 {
+            self.set_func(n - 1 - i, 8, bit(14 - i));
+        }
+        for i in 0..=7 {
+            self.set_func(8, n - 8 + i, bit(7 - i));
+        }
+        // Always-dark module.
+        self.set_func(n - 8, 8, true);
+    }
+
+    fn place_data(&mut self, codewords: &[u8]) {
+        let n = self.size;
+        let total_bits = codewords.len() * 8;
+        let mut bit_idx = 0usize;
+        let mut col = n as isize - 1;
+        let mut upward = true;
+        while col >= 1 {
+            if col == 6 {
+                col -= 1;
+            }
+            for step in 0..n {
+                let row = if upward { n - 1 - step } else { step };
+                for dc in 0..2 {
+                    let c = (col - dc) as usize;
+                    let idx = row * n + c;
+                    if self.reserved[idx] {
+                        continue;
+                    }
+                    let dark = if bit_idx < total_bits {
+                        ((codewords[bit_idx >> 3] >> (7 - (bit_idx & 7))) & 1) != 0
+                    } else {
+                        false
+                    };
+                    self.modules[idx] = dark;
+                    bit_idx += 1;
+                }
+            }
+            upward = !upward;
+            col -= 2;
+        }
+    }
+
+    fn masked(&self, mask: u8) -> Matrix {
+        let mut out = self.clone();
+        let n = self.size;
+        for r in 0..n {
+            for c in 0..n {
+                let idx = r * n + c;
+                if self.reserved[idx] {
+                    continue;
+                }
+                let flip = match mask {
+                    0 => (r + c) % 2 == 0,
+                    1 => r % 2 == 0,
+                    2 => c % 3 == 0,
+                    3 => (r + c) % 3 == 0,
+                    4 => ((r / 2) + (c / 3)) % 2 == 0,
+                    5 => ((r * c) % 2) + ((r * c) % 3) == 0,
+                    6 => (((r * c) % 2) + ((r * c) % 3)) % 2 == 0,
+                    _ => (((r + c) % 2) + ((r * c) % 3)) % 2 == 0,
+                };
+                if flip {
+                    out.modules[idx] = !out.modules[idx];
+                }
+            }
+        }
+        out.draw_format(mask);
+        out
+    }
+
+    fn penalty(&self) -> u32 {
+        let n = self.size;
+        let mut score = 0u32;
+        let mut dark_count = 0u32;
+        // Rule 1: adjacent runs >= 5 in rows and columns.
+        for r in 0..n {
+            let mut run = 1u32;
+            let mut prev = self.get(r, 0);
+            if prev {
+                dark_count += 1;
+            }
+            for c in 1..n {
+                let cur = self.get(r, c);
+                if cur {
+                    dark_count += 1;
+                }
+                if cur == prev {
+                    run += 1;
+                } else {
+                    if run >= 5 {
+                        score += 3 + (run - 5);
+                    }
+                    run = 1;
+                    prev = cur;
+                }
+            }
+            if run >= 5 {
+                score += 3 + (run - 5);
+            }
+        }
+        for c in 0..n {
+            let mut run = 1u32;
+            let mut prev = self.get(0, c);
+            for r in 1..n {
+                let cur = self.get(r, c);
+                if cur == prev {
+                    run += 1;
+                } else {
+                    if run >= 5 {
+                        score += 3 + (run - 5);
+                    }
+                    run = 1;
+                    prev = cur;
+                }
+            }
+            if run >= 5 {
+                score += 3 + (run - 5);
+            }
+        }
+        // Rule 2: 2×2 blocks of the same color.
+        for r in 0..n - 1 {
+            for c in 0..n - 1 {
+                let v = self.get(r, c);
+                if v == self.get(r, c + 1) && v == self.get(r + 1, c) && v == self.get(r + 1, c + 1)
+                {
+                    score += 3;
+                }
+            }
+        }
+        // Rule 4: balance of dark vs light modules.
+        let total = (n * n) as u32;
+        let pct = dark_count * 100 / total;
+        let diff = pct.abs_diff(50);
+        score += (diff / 5) * 10;
+        score
+    }
+}
+
+pub fn encode(data: &[u8]) -> Option<Matrix> {
+    let spec = VERSIONS.iter().find(|v| data.len() <= v.max_bytes)?;
+    let total_data = spec.data_per_block * spec.blocks;
+    let mut bits = Vec::with_capacity(total_data * 8);
+    let push = |out: &mut Vec<bool>, val: u32, count: usize| {
+        for i in (0..count).rev() {
+            out.push(((val >> i) & 1) != 0);
+        }
+    };
+    // Byte mode indicator (0100) + 8-bit character count (V1–V9).
+    push(&mut bits, 0b0100, 4);
+    push(&mut bits, data.len() as u32, 8);
+    for &b in data {
+        push(&mut bits, b as u32, 8);
+    }
+    // Terminator (up to 4 zero bits) + byte alignment.
+    let term = (total_data * 8 - bits.len()).min(4);
+    push(&mut bits, 0, term);
+    while bits.len() % 8 != 0 {
+        bits.push(false);
+    }
+    let mut codewords = Vec::with_capacity(total_data);
+    for chunk in bits.chunks(8) {
+        let mut byte = 0u8;
+        for &bit in chunk {
+            byte = (byte << 1) | bit as u8;
+        }
+        codewords.push(byte);
+    }
+    let mut pad_toggle = false;
+    while codewords.len() < total_data {
+        codewords.push(if pad_toggle { 0x11 } else { 0xEC });
+        pad_toggle = !pad_toggle;
+    }
+
+    let mut data_blocks = Vec::with_capacity(spec.blocks);
+    let mut ec_blocks = Vec::with_capacity(spec.blocks);
+    for i in 0..spec.blocks {
+        let start = i * spec.data_per_block;
+        let block = &codewords[start..start + spec.data_per_block];
+        data_blocks.push(block);
+        ec_blocks.push(rs_remainder(block, spec.ec_per_block));
+    }
+    let mut interleaved = Vec::with_capacity(total_data + spec.ec_per_block * spec.blocks);
+    for j in 0..spec.data_per_block {
+        for b in &data_blocks {
+            interleaved.push(b[j]);
+        }
+    }
+    for j in 0..spec.ec_per_block {
+        for e in &ec_blocks {
+            interleaved.push(e[j]);
+        }
+    }
+
+    let mut base = Matrix::new(spec.size);
+    base.draw_finder(0, 0);
+    base.draw_finder(0, spec.size - 7);
+    base.draw_finder(spec.size - 7, 0);
+    base.draw_timing();
+    if let Some(pos) = spec.align {
+        base.draw_alignment(pos, pos);
+    }
+    // Reserve format areas before placing data.
+    base.draw_format(0);
+    base.place_data(&interleaved);
+
+    let mut best: Option<(u32, Matrix)> = None;
+    for mask in 0..8u8 {
+        let candidate = base.masked(mask);
+        let penalty = candidate.penalty();
+        if best.as_ref().is_none_or(|(p, _)| penalty < *p) {
+            best = Some((penalty, candidate));
+        }
+    }
+    let _ = spec.version;
+    best.map(|(_, m)| m)
+}
+
+pub fn wifi_qr_image(ssid: &str, password: &str, target_px: u32) -> Image {
+    let payload = wifi_payload(ssid, password);
+    let Some(matrix) = encode(payload.as_bytes()) else {
+        return Image::default();
+    };
+    let quiet = 4usize;
+    let total_modules = matrix.size + quiet * 2;
+    let scale = ((target_px as usize) / total_modules).max(2);
+    let px_size = (total_modules * scale) as u32;
+    let mut buf = SharedPixelBuffer::<Rgba8Pixel>::new(px_size, px_size);
+    let bytes = buf.make_mut_bytes();
+    bytes.fill(255);
+    let w = px_size as usize;
+    for r in 0..matrix.size {
+        for c in 0..matrix.size {
+            if !matrix.get(r, c) {
+                continue;
+            }
+            let y0 = (r + quiet) * scale;
+            let x0 = (c + quiet) * scale;
+            for dy in 0..scale {
+                let row_off = (y0 + dy) * w;
+                for dx in 0..scale {
+                    let off = (row_off + x0 + dx) * 4;
+                    // Deep slate-black for crisp scan contrast on white.
+                    bytes[off] = 18;
+                    bytes[off + 1] = 22;
+                    bytes[off + 2] = 28;
+                    bytes[off + 3] = 255;
+                }
+            }
+        }
+    }
+    Image::from_rgba8(buf)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wifi_escaping_and_format_bits() {
+        assert_eq!(
+            wifi_payload("My;Net:1", "p\\a,s;s"),
+            r"WIFI:T:WPA;S:My\;Net\:1;P:p\\a\,s\;s;;"
+        );
+        assert_eq!(format_bits(0), 0x77C4);
+        assert_eq!(format_bits(7), 0x6976);
+    }
+
+    #[test]
+    fn encodes_versions_1_through_6_with_finders() {
+        let short = encode(b"WIFI:T:nopass;S:A;;").unwrap();
+        assert_eq!(short.size, 25);
+        // Top-left 7×7 finder corners & center must be dark.
+        assert!(short.get(0, 0) && short.get(0, 6) && short.get(6, 0) && short.get(3, 3));
+        assert!(!short.get(1, 1) && !short.get(5, 5));
+        // Top-right and bottom-left finder centers must be dark.
+        assert!(short.get(3, short.size - 4));
+        assert!(short.get(short.size - 4, 3));
+        // Always-dark module.
+        assert!(short.get(short.size - 8, 8));
+
+        // Max-length WPA payload (32-byte SSID + 63-byte password).
+        let ssid = "A".repeat(32);
+        let pass = "B".repeat(63);
+        let payload = wifi_payload(&ssid, &pass);
+        let full = encode(payload.as_bytes()).unwrap();
+        assert_eq!(full.size, 41);
+    }
+
+    #[test]
+    fn image_renders_quiet_zone() {
+        let img = wifi_qr_image("HotSoul", "password123", 180);
+        assert!(img.size().width >= 100);
+        assert_eq!(img.size().width, img.size().height);
+    }
+}

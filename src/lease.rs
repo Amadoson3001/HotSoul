@@ -36,10 +36,16 @@ impl Pool {
     }
 }
 #[derive(Default)]
-pub struct Leases(HashMap<[u8; 6], (u8, Instant)>);
+pub struct Leases(HashMap<[u8; 6], (u8, Instant, String)>);
 impl Leases {
     pub fn contains(&self, mac: [u8; 6]) -> bool {
         self.0.contains_key(&mac)
+    }
+    pub fn hostname(&self, mac: [u8; 6]) -> Option<&str> {
+        self.0
+            .get(&mac)
+            .map(|(_, _, name)| name.as_str())
+            .filter(|s| !s.is_empty())
     }
     pub fn reply(&mut self, p: &[u8], gw: Ipv4Addr, pool: Pool) -> Option<Vec<u8>> {
         if p.len() < 244
@@ -55,6 +61,7 @@ impl Leases {
         }
         let mut kind = 0;
         let mut request = None;
+        let mut hostname = String::new();
         let mut i = 240;
         while i < p.len() {
             let code = p[i];
@@ -72,12 +79,23 @@ impl Leases {
             match code {
                 53 if n == 1 => kind = v[0],
                 50 if n == 4 => request = Some(v),
+                12 if n > 0 => {
+                    hostname = v
+                        .iter()
+                        .copied()
+                        .filter(|b| (32..=126).contains(b))
+                        .take(32)
+                        .map(|b| b as char)
+                        .collect::<String>()
+                        .trim()
+                        .to_string();
+                }
                 54 if v != gw.octets() => return None,
                 _ => {}
             }
         }
         let now = Instant::now();
-        self.0.retain(|_, (_, expiry)| *expiry > now);
+        self.0.retain(|_, (_, expiry, _)| *expiry > now);
         if kind == 7 {
             self.0.remove(&mac);
             return None;
@@ -87,7 +105,11 @@ impl Leases {
         }
         let mut ip = gw.octets();
         let free = |host: &u8| {
-            *host != ip[3] && !self.0.iter().any(|(key, (n, _))| *key != mac && n == host)
+            *host != ip[3]
+                && !self
+                    .0
+                    .iter()
+                    .any(|(key, (n, _, _))| *key != mac && n == host)
         };
         let host = if kind == 3 {
             let requested = request.unwrap_or(&p[12..16]);
@@ -98,21 +120,36 @@ impl Leases {
                 return None;
             }
             requested[3]
-        } else if let Some((host, _)) = self.0.get(&mac) {
+        } else if let Some((host, _, _)) = self.0.get(&mac) {
             *host
         } else {
             (pool.start..=pool.end).find(free)?
         };
         ip[3] = host;
         let seconds = pool.hours * 3600;
+        let existing_name = self
+            .0
+            .get(&mac)
+            .map(|(_, _, n)| n.clone())
+            .unwrap_or_default();
+        let final_name = if !hostname.is_empty() {
+            hostname
+        } else {
+            existing_name
+        };
         if kind == 3 || !self.0.contains_key(&mac) {
             self.0.insert(
                 mac,
                 (
                     host,
                     now + Duration::from_secs(if kind == 1 { 60 } else { seconds.into() }),
+                    final_name,
                 ),
             );
+        } else if !final_name.is_empty()
+            && let Some(entry) = self.0.get_mut(&mac)
+        {
+            entry.2 = final_name;
         }
         let mut out = vec![0u8; 240];
         out[..3].copy_from_slice(&[2, 1, 6]);
@@ -169,11 +206,14 @@ mod tests {
         assert_eq!(leases.reply(&p, gw, pool).unwrap()[19], 11);
         p[242] = 3;
         p.pop();
-        p.extend([50, 4, 192, 168, 137, 10, 255]);
+        p.extend([50, 4, 192, 168, 137, 10, 12, 6]);
+        p.extend(b"iPhone");
+        p.push(255);
         assert!(leases.reply(&p, gw, pool).is_none());
         p[29] = 0;
         let ack = leases.reply(&p, gw, pool).unwrap();
         assert_eq!(ack[242], 5);
         assert!(ack.windows(6).any(|s| s == [6, 4, 1, 1, 1, 1]));
+        assert_eq!(leases.hostname([2, 0, 0, 0, 0, 0]), Some("iPhone"));
     }
 }

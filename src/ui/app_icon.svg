@@ -1,0 +1,26 @@
+<svg width="256" height="256" viewBox="0 0 256 256" xmlns="http://www.w3.org/2000/svg">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="256" y2="256" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#1E2430"/>
+      <stop offset="100%" stop-color="#12161C"/>
+    </linearGradient>
+    <linearGradient id="wave" x1="40" y1="68" x2="216" y2="188" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#8BC0F0"/>
+      <stop offset="55%" stop-color="#5B9BD5"/>
+      <stop offset="100%" stop-color="#34C78A"/>
+    </linearGradient>
+    <radialGradient id="glow" cx="128" cy="176" r="78" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#5B9BD5" stop-opacity="0.28"/>
+      <stop offset="100%" stop-color="#5B9BD5" stop-opacity="0"/>
+    </radialGradient>
+  </defs>
+  <rect x="8" y="8" width="240" height="240" rx="54" fill="url(#bg)" stroke="#314155" stroke-width="6"/>
+  <circle cx="128" cy="168" r="82" fill="url(#glow)"/>
+  <g fill="none" stroke="url(#wave)" stroke-width="18" stroke-linecap="round">
+    <path d="M 48 110 A 104 104 0 0 1 208 110"/>
+    <path d="M 76 138 A 66 66 0 0 1 180 138"/>
+    <path d="M 103 166 A 32 32 0 0 1 153 166"/>
+  </g>
+  <circle cx="128" cy="190" r="14" fill="#8BC0F0"/>
+  <circle cx="128" cy="190" r="6" fill="#E8F4FF"/>
+</svg>

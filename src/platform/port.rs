@@ -191,7 +191,7 @@ impl Port {
             if let Ok(setbuff) =
                 lib.get::<unsafe extern "C" fn(Handle, i32) -> i32>(b"pcap_setbuff\0")
             {
-                (setbuff)(h, 1024 * 1024);
+                (setbuff)(h, 2 * 1024 * 1024);
             }
             let mut port = Self {
                 wake: None,

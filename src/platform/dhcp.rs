@@ -16,10 +16,10 @@ use std::{
 };
 use windows::core::GUID;
 fn label(mac: Mac) -> String {
-    mac.iter()
-        .map(|b| format!("{b:02X}"))
-        .collect::<Vec<_>>()
-        .join(":")
+    format!(
+        "{:02X}:{:02X}:{:02X}:{:02X}:{:02X}:{:02X}",
+        mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]
+    )
 }
 use windows_sys::Win32::{
     NetworkManagement::IpHelper::*,
@@ -161,8 +161,9 @@ impl Server {
                     .flatten();
                 let mut previous = None;
                 let start = Instant::now();
+                let mut packets = Vec::with_capacity(32);
                 while active.load(Ordering::Acquire) {
-                    if last.elapsed() > Duration::from_secs(1) {
+                    if last.elapsed() > Duration::from_secs(3) {
                         validate(wan, index, true)?;
                         if let Some(f) = log.as_mut() {
                             use std::io::Write;
@@ -195,13 +196,15 @@ impl Server {
                         last = Instant::now()
                     }
                     let mut router = gateway.lock().unwrap();
+                    router.recycle(&mut packets);
+                    let batch_now = Instant::now();
                     let mut count = 0;
                     while count < 128 {
                         let Some(packet) = port.read()? else { break };
-                        router.input(packet);
+                        router.input_at(packet, batch_now);
                         count += 1
                     }
-                    let packets = router.tick();
+                    router.tick_into(&mut packets);
                     let delay = router.idle_delay(count, packets.len());
                     drop(router);
                     port.write_frames(&packets)?;
@@ -245,11 +248,23 @@ impl Server {
         self.g
             .lock()
             .unwrap()
-            .clients()
-            .map(|(m, ip, rate)| Device {
-                mac: label(m),
-                ip: ip.to_string(),
-                rate,
+            .client_info()
+            .map(|(m, ip, rate, name, rx_bps, tx_bps)| {
+                let mbps = (rx_bps as f32 + tx_bps as f32) * 0.000008;
+                let speed = if mbps >= 1.0 {
+                    format!("{mbps:.1} Mbps")
+                } else if mbps >= 0.001 {
+                    format!("{:.0} Kbps", mbps * 1000.0)
+                } else {
+                    String::new()
+                };
+                Device {
+                    mac: label(m),
+                    ip: ip.to_string(),
+                    rate,
+                    name: name.to_string(),
+                    speed,
+                }
             })
             .collect()
     }

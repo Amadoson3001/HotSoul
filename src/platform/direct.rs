@@ -28,7 +28,7 @@ fn enable(cfg: &INetSharingConfiguration, role: SHARINGCONNECTIONTYPE, label: &s
                     return Ok(());
                 }
                 if poll < 13 {
-                    sleep(Duration::from_millis(50));
+                    sleep(Duration::from_millis(if poll < 8 { 20 } else { 50 }));
                 }
             }
             if let Err(error) = result {
@@ -49,11 +49,10 @@ fn direct_adapter() -> Option<(GUID, u32)> {
         let rows =
             std::slice::from_raw_parts((*table).Table.as_ptr(), (*table).NumEntries as usize);
         let result = rows.iter().find_map(|r| {
-            let desc = String::from_utf16_lossy(&r.Description);
-            let g = r.InterfaceGuid;
-            if r.OperStatus != 1 || !desc.contains("Wi-Fi Direct") {
+            if r.OperStatus != 1 || !super::adapter::is_wifi_direct(&r.Description) {
                 return None;
             }
+            let g = r.InterfaceGuid;
             // NDIS filter rows can share the physical adapter description. Only
             // accept a record with an IPv4 binding, as required by ICS.
             let mut ipv4 = MIB_IPINTERFACE_ROW {
@@ -133,6 +132,9 @@ impl Direct {
     pub fn start(source: GUID, name: HSTRING, password: HSTRING, explicit: bool) -> Result<Self> {
         // A driver may alternate between two Wi-Fi Direct virtual interfaces.
         for attempt in 0..3 {
+            if super::network::cancelled() {
+                return Err("Startup cancelled.".into());
+            }
             match Self::publish(source, &name, &password, explicit, None) {
                 Err(e) if attempt < 2 && e.to_string().starts_with("ICS target:") => {
                     sleep(Duration::from_millis(1300))
@@ -276,8 +278,12 @@ impl Direct {
             index: 0,
         };
         ap.publisher.Start()?;
+        let mut poll_idx = 0u32;
         let deadline = std::time::Instant::now() + Duration::from_secs(8);
         while std::time::Instant::now() < deadline {
+            if super::network::cancelled() {
+                return Err("Startup cancelled.".into());
+            }
             let state = ap.publisher.Status()?;
             if state == Status::Aborted {
                 return Ok(None);
@@ -288,7 +294,8 @@ impl Direct {
                 ap.index = index;
                 return Ok(Some((ap, id)));
             }
-            sleep(Duration::from_millis(60));
+            sleep(Duration::from_millis(if poll_idx < 10 { 15 } else { 40 }));
+            poll_idx += 1;
         }
         Err("No active Wi-Fi Direct interface.".into())
     }
@@ -305,6 +312,9 @@ impl Direct {
             // grace period if there is no matching listener. Recheck in Server.
             let deadline = std::time::Instant::now() + Duration::from_millis(2600);
             while std::time::Instant::now() < deadline {
+                if super::network::cancelled() {
+                    return Err("Startup cancelled.".into());
+                }
                 let ports = super::adapter::listeners(67)?;
                 if !ports.is_empty()
                     && super::adapter::private_ips(self.index)
@@ -357,6 +367,8 @@ impl Direct {
             } else {
                 String::new()
             };
+            let source_key = format!("{source:?}");
+            let dest_key = format!("{dest:?}");
             loop {
                 let mut values = [VARIANT::default()];
                 let mut count = 0;
@@ -376,9 +388,9 @@ impl Direct {
                 let key = id.trim_matches(['{', '}', '\0', ' ']);
                 let name = props.Name()?.to_string();
                 let upstream = (!wan_name.is_empty() && name == wan_name)
-                    || key.eq_ignore_ascii_case(&format!("{source:?}"));
-                let downstream = (!alias.is_empty() && name == alias)
-                    || key.eq_ignore_ascii_case(&format!("{dest:?}"));
+                    || key.eq_ignore_ascii_case(&source_key);
+                let downstream =
+                    (!alias.is_empty() && name == alias) || key.eq_ignore_ascii_case(&dest_key);
                 if cfg.SharingEnabled()?.as_bool() {
                     let public = cfg.SharingConnectionType()? == ICSSHARINGTYPE_PUBLIC;
                     if public {
@@ -492,15 +504,17 @@ impl Direct {
                 })
                 .filter_map(|r| {
                     let ip = Ipv4Addr::from(r.Address.Ipv4.sin_addr.S_un.S_addr.to_ne_bytes());
-                    let mac = r.PhysicalAddress[..6]
-                        .iter()
-                        .map(|b| format!("{b:02X}"))
-                        .collect::<Vec<_>>()
-                        .join(":");
+                    let p = &r.PhysicalAddress;
+                    let mac = format!(
+                        "{:02X}:{:02X}:{:02X}:{:02X}:{:02X}:{:02X}",
+                        p[0], p[1], p[2], p[3], p[4], p[5]
+                    );
                     ip.is_private().then(|| Device {
                         mac,
                         ip: ip.to_string(),
                         rate: 0,
+                        name: String::new(),
+                        speed: String::new(),
                     })
                 })
                 .collect();

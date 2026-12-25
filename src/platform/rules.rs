@@ -18,11 +18,32 @@ fn check(code: u32) -> Result<()> {
         _ => Err(format!("Windows network rule error {code:#x}").into()),
     }
 }
-pub fn neighbor(mac: &str) -> Option<Ipv4Addr> {
-    let key = mac.replace([':', '-'], "").to_ascii_lowercase();
-    if key.len() != 12 {
-        return None;
+fn parse_mac(mac: &str) -> Option<[u8; 6]> {
+    let mut out = [0u8; 6];
+    let mut i = 0;
+    let bytes = mac.as_bytes();
+    let hex = |b: u8| match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    };
+    for slot in &mut out {
+        while i < bytes.len() && matches!(bytes[i], b':' | b'-') {
+            i += 1;
+        }
+        let hi = hex(*bytes.get(i)?)?;
+        let lo = hex(*bytes.get(i + 1)?)?;
+        *slot = (hi << 4) | lo;
+        i += 2;
     }
+    while i < bytes.len() && matches!(bytes[i], b':' | b'-') {
+        i += 1;
+    }
+    (i == bytes.len()).then_some(out)
+}
+pub fn neighbor(mac: &str) -> Option<Ipv4Addr> {
+    let target = parse_mac(mac)?;
     let mut table = null_mut();
     unsafe {
         if GetIpNetTable2(AF_INET, &mut table) != 0 || table.is_null() {
@@ -34,14 +55,12 @@ pub fn neighbor(mac: &str) -> Option<Ipv4Addr> {
             .iter()
             .filter(|r| r.PhysicalAddressLength == 6 && r.State >= 2)
             .find_map(|r| {
-                let bytes = r.PhysicalAddress[..6]
-                    .iter()
-                    .map(|b| format!("{b:02x}"))
-                    .collect::<String>();
+                if r.PhysicalAddress[..6] != target {
+                    return None;
+                }
                 let ip = Ipv4Addr::from(r.Address.Ipv4.sin_addr.S_un.S_addr.to_ne_bytes());
                 let mut index = 0;
-                (bytes == key
-                    && ip.is_private()
+                (ip.is_private()
                     && GetBestInterface(u32::from(ip).to_be(), &mut index) == 0
                     && index == r.InterfaceIndex)
                     .then_some(ip)

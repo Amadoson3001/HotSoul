@@ -1,332 +1,1775 @@
 component Label inherits Text {
-    color: #f1f2f3;
-    font-size: 15px;
+    color: #f2f4f7;
+    font-size: 13px;
     vertical-alignment: center;
     overflow: elide;
 }
 component Hint inherits Label {
-    font-size: 13px;
-    color: #b3b9c0;
+    font-size: 12px;
+    color: #9aa3b0;
 }
-component ChoiceRow inherits Rectangle {
-    in property<string> caption;
-    in property<bool> chosen;
-    in property<bool> locked;
-    callback pick();
-    height: 34px;
-    border-radius: 5px;
-    background: chosen ? #334454 : hit.has-hover && !locked ? #30343a : transparent;
-    animate background { duration: 100ms; }
-    Rectangle {
-        x: 11px; width: 14px; height: 14px; border-radius: 7px;
-        border-width: 1px; border-color: root.chosen ? #aecadf : #777e85;
-        if root.chosen : Rectangle { width: 8px; height: 8px; border-radius: 4px; background: #b5d2e6; }
+component Rule inherits Rectangle {
+    height: 1px;
+    background: #2e333d;
+}
+component Pill inherits Rectangle {
+    in property <string> caption;
+    in property <color> text-color: #9aa3b0;
+    in property <color> fill: #232730;
+    in property <color> stroke: transparent;
+    height: 20px;
+    border-radius: 10px;
+    background: root.fill;
+    border-width: root.stroke == transparent ? 0px : 1px;
+    border-color: root.stroke;
+    animate background { duration: 180ms; easing: ease-out; }
+    animate border-color { duration: 180ms; easing: ease-out; }
+    animate width { duration: 180ms; easing: ease-out; }
+    Label {
+        x: 8px;
+        width: parent.width - 16px;
+        text: root.caption;
+        font-size: 11px;
+        font-weight: 500;
+        color: root.text-color;
+        horizontal-alignment: center;
+        animate color { duration: 160ms; easing: ease-out; }
     }
-    Label { x: 36px; width: parent.width - 41px; font-size: 14px; text: root.caption; }
-    hit := TouchArea { enabled: !root.locked; mouse-cursor: pointer; clicked => { root.pick(); } }
 }
-component Rule inherits Rectangle { height: 1px; background: #383b40; }
-component Button inherits Rectangle {
+component ActionButton inherits Rectangle {
     in property <string> caption;
     in property <bool> primary;
+    in property <bool> danger;
     in property <bool> plain;
+    in property <bool> disabled;
+    in property <length> font-size: 13px;
+    in property <color> text-color: #eef1f5;
+    in property <color> hover-bg: #2a2f39;
     callback tapped;
-    height: 35px;
+    height: 34px;
     border-radius: 6px;
+    opacity: root.disabled ? 0.45 : 1;
     border-width: plain || primary ? 0px : 1px;
-    border-color: #51565e;
-    background: tap.pressed ? #425567 : primary ? (tap.has-hover ? #607e95 : #4e6d84) : tap.has-hover ? #35393f : plain ? transparent : #212327;
-    animate background { duration: 120ms; }
-    Label { text: root.caption; horizontal-alignment: center; font-size: 14px; font-weight: 500; }
-    tap := TouchArea { mouse-cursor: pointer; clicked => { root.tapped(); } }
-}
-component Toggle inherits Rectangle {
-    in-out property<bool> on;
-    in property<bool> controlled;
-    callback requested();
-    in property<duration> speed: 160ms;
-    width: 44px; height: 23px; border-radius: 12px;
-    background: on ? #56778e : #4a4e54;
-    animate background { duration: root.speed; }
-    Rectangle {
-        width: 17px; height: 17px; y: 3px; x: root.on ? 24px : 3px;
-        border-radius: 9px; background: #fafafa;
-        animate x { duration: root.speed; easing: ease-in-out; }
+    border-color: root.danger ? #6e363c : #383e4a;
+    background: tap.pressed && !root.disabled ? (root.primary ? #4a86be : root.danger ? #4a262b : #313744)
+        : root.primary ? (tap.has-hover && !root.disabled ? #6da8df : #5b9bd5)
+        : root.danger ? (tap.has-hover && !root.disabled ? #422529 : #311d20)
+        : tap.has-hover && !root.disabled ? root.hover-bg
+        : root.plain ? transparent
+        : #232730;
+    animate background { duration: 110ms; easing: ease-out; }
+    animate border-color { duration: 110ms; easing: ease-out; }
+    animate opacity { duration: 140ms; easing: ease-out; }
+    Label {
+        text: root.caption;
+        horizontal-alignment: center;
+        font-size: root.font-size;
+        font-weight: 500;
+        color: root.primary ? #ffffff : root.danger ? #f0959c : root.text-color;
+        animate color { duration: 140ms; easing: ease-out; }
     }
-    TouchArea { mouse-cursor: pointer; clicked => { if root.controlled {root.requested();} else { root.on = !root.on; } } }
+    tap := TouchArea {
+        enabled: !root.disabled;
+        mouse-cursor: pointer;
+        clicked => { root.tapped(); }
+    }
+}
+component SegButton inherits Rectangle {
+    in property <string> caption;
+    in property <bool> selected;
+    in property <bool> disabled;
+    in property <bool> track-pill;
+    callback tapped;
+    height: 30px;
+    border-radius: 5px;
+    background: root.track-pill
+        ? (tap.has-hover && !root.disabled && !root.selected ? #232831 : transparent)
+        : (root.selected ? #2d465f : (tap.has-hover && !root.disabled ? #262b34 : transparent));
+    border-width: root.track-pill ? 0px : (root.selected ? 1px : 0px);
+    border-color: #4a78a3;
+    animate background { duration: 120ms; easing: ease-out; }
+    animate border-color { duration: 120ms; easing: ease-out; }
+    Label {
+        text: root.caption;
+        horizontal-alignment: center;
+        font-size: 12px;
+        font-weight: root.selected ? 600 : 500;
+        color: root.selected ? #f2f6fb : #b8c0cc;
+        animate color { duration: 140ms; easing: ease-out; }
+    }
+    tap := TouchArea {
+        enabled: !root.disabled;
+        mouse-cursor: pointer;
+        clicked => { root.tapped(); }
+    }
+}
+component PowerSwitch inherits Rectangle {
+    in-out property <bool> on;
+    in property <bool> busy;
+    in property <bool> pulse;
+    in property <bool> disabled;
+    callback requested();
+    width: 52px;
+    height: 28px;
+    border-radius: 14px;
+    opacity: root.disabled ? 0.5 : 1;
+    background: root.busy ? (root.pulse ? #5b9bd5 : #355b80) : root.on ? #34c78a : #363b45;
+    border-width: 1px;
+    border-color: root.busy ? #7bb5ea : root.on ? #43d99b : #484f5c;
+    animate background { duration: 180ms; easing: ease-out; }
+    animate border-color { duration: 180ms; easing: ease-out; }
+    animate opacity { duration: 150ms; easing: ease-out; }
+    Rectangle {
+        width: tap.pressed && !root.busy ? 24px : 20px;
+        height: 20px;
+        y: (parent.height - self.height) / 2;
+        x: root.busy ? (parent.width - self.width) / 2 : root.on ? parent.width - self.width - 4px : 4px;
+        border-radius: 10px;
+        background: #ffffff;
+        animate x { duration: 180ms; easing: cubic-bezier(0.22, 1, 0.36, 1); }
+        animate width { duration: 100ms; easing: ease-out; }
+    }
+    tap := TouchArea {
+        mouse-cursor: pointer;
+        clicked => { root.requested(); }
+    }
+}
+component MiniToggle inherits Rectangle {
+    in-out property <bool> on;
+    callback requested();
+    width: 40px;
+    height: 22px;
+    border-radius: 11px;
+    background: root.on ? #5b9bd5 : #363b45;
+    animate background { duration: 150ms; easing: ease-out; }
+    Rectangle {
+        width: 16px;
+        height: 16px;
+        y: (parent.height - self.height) / 2;
+        x: root.on ? 21px : 3px;
+        border-radius: 8px;
+        background: #ffffff;
+        animate x { duration: 150ms; easing: ease-out; }
+    }
+    TouchArea {
+        mouse-cursor: pointer;
+        clicked => { root.requested(); }
+    }
 }
 component MenuRow inherits Rectangle {
     in property <string> caption;
+    in property <string> summary;
     in property <string> badge;
+    in property <bool> badge-active;
     in property <image> glyph;
     in property <bool> active;
     callback tapped;
-    height: 45px; border-radius: 6px;
-    background: tap.pressed ? #39434c : active ? #2e3942 : tap.has-hover ? #2b2e33 : transparent;
-    animate background { duration: 140ms; }
-    Image { x: 10px; width: 20px; height: 20px; source: root.glyph; }
-    Label { x: 44px; text: root.caption; }
-    Hint { x: parent.width - 68px; width: 32px; text: root.badge; horizontal-alignment: right; }
-    Label { x: parent.width - 22px; text: "›"; font-size: 21px; color: #c3cbd2; }
-    tap := TouchArea { mouse-cursor: pointer; clicked => { root.tapped(); } }
+    height: 46px;
+    border-radius: 7px;
+    background: tap.pressed ? #283340 : root.active ? #232a34 : tap.has-hover ? #22262e : transparent;
+    animate background { duration: 110ms; easing: ease-out; }
+    Image {
+        x: 12px;
+        y: 13px;
+        width: 19px;
+        height: 19px;
+        source: root.glyph;
+    }
+    Label {
+        x: 42px;
+        width: 132px;
+        text: root.caption;
+        font-size: 13.5px;
+        font-weight: root.active ? 600 : 500;
+        color: root.active ? #ffffff : #e6eaf0;
+        animate color { duration: 120ms; easing: ease-out; }
+    }
+    if root.summary != "" : Label {
+        x: 170px;
+        width: parent.width - 196px;
+        text: root.summary;
+        font-size: 11.5px;
+        color: #8e97a6;
+        horizontal-alignment: right;
+    }
+    if root.badge != "" : Rectangle {
+        x: parent.width - 54px;
+        y: 13px;
+        width: 28px;
+        height: 20px;
+        border-radius: 10px;
+        background: root.badge-active ? #22364a : #252932;
+        border-width: root.badge-active ? 1px : 0px;
+        border-color: #3a5b7c;
+        animate background { duration: 150ms; easing: ease-out; }
+        animate border-color { duration: 150ms; easing: ease-out; }
+        Label {
+            text: root.badge;
+            font-size: 11px;
+            font-weight: 600;
+            color: root.badge-active ? #8bc0f0 : #8e97a6;
+            horizontal-alignment: center;
+            animate color { duration: 150ms; easing: ease-out; }
+        }
+    }
+    Label {
+        x: tap.has-hover || root.active ? parent.width - 17px : parent.width - 20px;
+        width: 12px;
+        text: "›";
+        font-size: 18px;
+        color: root.active ? #8bc0f0 : #737c8b;
+        horizontal-alignment: right;
+        animate x { duration: 140ms; easing: ease-out; }
+        animate color { duration: 120ms; easing: ease-out; }
+    }
+    tap := TouchArea {
+        mouse-cursor: pointer;
+        clicked => { root.tapped(); }
+    }
+}
+component SourceRow inherits Rectangle {
+    in property <string> caption;
+    in property <bool> chosen;
+    in property <bool> locked;
+    callback pick();
+    height: 34px;
+    border-radius: 6px;
+    background: root.chosen ? #243647 : tap.has-hover && !root.locked ? #232730 : transparent;
+    animate background { duration: 100ms; easing: ease-out; }
+    Rectangle {
+        x: 10px;
+        y: 10px;
+        width: 14px;
+        height: 14px;
+        border-radius: 7px;
+        border-width: 1.5px;
+        border-color: root.chosen ? #6da8df : #596170;
+        animate border-color { duration: 140ms; easing: ease-out; }
+        Rectangle {
+            width: root.chosen ? 8px : 0px;
+            height: root.chosen ? 8px : 0px;
+            x: (parent.width - self.width) / 2;
+            y: (parent.height - self.height) / 2;
+            opacity: root.chosen ? 1 : 0;
+            border-radius: 4px;
+            background: #6da8df;
+            animate width, height, x, y { duration: 150ms; easing: cubic-bezier(0.22, 1, 0.36, 1); }
+            animate opacity { duration: 120ms; easing: ease-out; }
+        }
+    }
+    Label {
+        x: 34px;
+        width: parent.width - 42px;
+        text: root.caption;
+        font-size: 13px;
+        font-weight: root.chosen ? 600 : 400;
+        color: root.chosen ? #f4f7fb : #cdd4de;
+        animate color { duration: 120ms; easing: ease-out; }
+    }
+    tap := TouchArea {
+        enabled: !root.locked;
+        mouse-cursor: pointer;
+        clicked => { root.pick(); }
+    }
+}
+component DeviceRow inherits Rectangle {
+    in property <string> ip;
+    in property <string> mac;
+    in property <string> name;
+    in property <string> speed;
+    in property <int> rate;
+    in property <bool> chosen;
+    in property <bool> locked;
+    callback pick();
+    height: 48px;
+    border-radius: 6px;
+    background: root.chosen ? #243647 : tap.has-hover && !root.locked ? #232730 : transparent;
+    border-width: root.chosen ? 1px : 0px;
+    border-color: #3a5b7c;
+    animate background { duration: 100ms; easing: ease-out; }
+    animate border-color { duration: 100ms; easing: ease-out; }
+    Rectangle {
+        x: 10px;
+        y: 18px;
+        width: 12px;
+        height: 12px;
+        border-radius: 6px;
+        border-width: 1.5px;
+        border-color: root.chosen ? #6da8df : #596170;
+        animate border-color { duration: 140ms; easing: ease-out; }
+        Rectangle {
+            width: root.chosen ? 7px : 0px;
+            height: root.chosen ? 7px : 0px;
+            x: (parent.width - self.width) / 2;
+            y: (parent.height - self.height) / 2;
+            opacity: root.chosen ? 1 : 0;
+            border-radius: 3.5px;
+            background: #6da8df;
+            animate width, height, x, y { duration: 150ms; easing: cubic-bezier(0.22, 1, 0.36, 1); }
+            animate opacity { duration: 120ms; easing: ease-out; }
+        }
+    }
+    Label {
+        x: 30px;
+        y: 7px;
+        width: parent.width - (root.speed != "" ? 176px : 116px);
+        height: 18px;
+        text: root.name != "" ? root.name : (root.ip == "" ? "Pending address" : root.ip);
+        font-size: 13px;
+        font-weight: 600;
+        color: root.chosen ? #ffffff : #e6eaf0;
+        animate color { duration: 120ms; easing: ease-out; }
+    }
+    if root.speed != "" : Label {
+        x: parent.width - 144px;
+        y: 7px;
+        width: 60px;
+        height: 18px;
+        horizontal-alignment: right;
+        text: root.speed;
+        font-size: 11px;
+        font-weight: 600;
+        color: #8bc0f0;
+    }
+    Label {
+        x: 30px;
+        y: 25px;
+        width: parent.width - 116px;
+        height: 16px;
+        text: root.name != "" ? (root.ip + " · " + root.mac) : root.mac;
+        font-size: 11px;
+        color: #8e97a6;
+    }
+    Pill {
+        x: parent.width - 80px;
+        y: 14px;
+        width: 72px;
+        caption: root.rate == -1 ? "Blocked" : root.rate == 0 ? "Unlimited" : root.rate + " Mbps";
+        fill: root.rate == -1 ? #352025 : root.rate > 0 ? #22364a : #232730;
+        text-color: root.rate == -1 ? #f0959c : root.rate > 0 ? #8bc0f0 : #9aa3b0;
+        stroke: root.rate == -1 ? #5e3137 : root.rate > 0 ? #35526e : transparent;
+    }
+    tap := TouchArea {
+        enabled: !root.locked;
+        mouse-cursor: pointer;
+        clicked => { root.pick(); }
+    }
 }
 component Field inherits Rectangle {
-    in-out property<string> value <=> input.text;
-    in property<bool> secret;
-    in-out property<bool> revealed;
-    height: 36px; border-radius: 6px; border-width: 1px;
-    background: #1b1c1f; border-color: input.has-focus ? #94b5cc : #585d64;
-    animate border-color { duration: 120ms; }
+    in-out property <string> value <=> input.text;
+    in property <bool> secret;
+    in property <bool> copyable;
+    in-out property <bool> revealed;
+    in property <bool> copied;
+    callback copy-clicked();
+    callback edited();
+    callback accepted();
+    height: 36px;
+    border-radius: 6px;
+    border-width: 1px;
+    background: #15171b;
+    border-color: input.has-focus ? #5b9bd5 : #323742;
+    animate border-color { duration: 120ms; easing: ease-out; }
     input := TextInput {
-        x: 10px; width: parent.width - (root.secret ? 68px : 20px);
-        height: parent.height; vertical-alignment: center;
-        color: #f3f3f3; font-size: 15px; single-line: true;
+        x: 10px;
+        width: parent.width - (root.secret ? (root.copyable ? 114px : 62px) : 20px);
+        height: parent.height;
+        vertical-alignment: center;
+        color: #f2f4f7;
+        font-size: 13.5px;
+        single-line: true;
         input-type: root.secret && !root.revealed ? password : text;
-        selection-background-color: #506d83;
+        selection-background-color: #365778;
+        edited => { root.edited(); }
+        accepted => { root.accepted(); }
     }
-    if secret : Button { x: parent.width - 53px; width: 51px; height: 32px; plain: true;
-        caption: root.revealed ? "Hide" : "Show"; tapped => { root.revealed = !root.revealed; } }
+    if root.secret : ActionButton {
+        x: parent.width - (root.copyable ? 104px : 52px);
+        y: 4px;
+        width: 48px;
+        height: 28px;
+        plain: true;
+        caption: root.revealed ? "Hide" : "Show";
+        tapped => { root.revealed = !root.revealed; }
+    }
+    if root.secret && root.copyable : ActionButton {
+        x: parent.width - 54px;
+        y: 4px;
+        width: 50px;
+        height: 28px;
+        plain: true;
+        caption: root.copied ? "Copied" : "Copy";
+        tapped => { root.copy-clicked(); }
+    }
 }
-export struct Client { mac: string, ip: string, rate: int }
+
+export struct Client { mac: string, ip: string, rate: int, name: string, speed: string }
+
 export component Dashboard inherits Window {
     title: "HotSoul";
+    icon: @image-url("app_icon.svg");
     no-frame: true;
-    min-width: 340px; preferred-width: 340px; max-width: 700px;
-    height: 488px; background: #202124;
-    default-font-size: 15px;
-    callback exit(); callback minimize(); callback drag(float,float);
+    min-width: 360px;
+    preferred-width: 360px;
+    max-width: 740px;
+    height: 520px;
+    background: #16181c;
+    default-font-size: 13px;
+
+    callback exit();
+    callback minimize();
+    callback drag-start();
+    callback drag-move();
+    callback drag-end();
     callback resize(float);
-    callback validate(string,string) -> string;
-    in property<image> plot;
-    in property<string> adapter: "Measuring…";
-    in property<string> down: "—";
-    in property<string> up: "—";
-    in-out property<int> page: 0;
-    property<int> content: 2;
-    property<bool> motion: true;
-    in property<[string]> sources: ["Automatic"];
-    in-out property<string> choice: "Automatic";
-    in property<string> live-source;
-    in property<string> info;
-    in-out property<bool> custom: false;
-    in-out property<string> first: "100";
-    in-out property<string> last: "180";
-    in-out property<string> hours: "12";
-    in-out property<string> dns: "1.1.1.1";
-
-    in property<bool> restricted;
-    in property<bool> npcap;
-    private property<bool> unavailable: !root.sharing && (root.custom ? !root.npcap : root.restricted);
-    in property<bool> sharing;
-    in property<bool> direct;
-    in property<string> radio;
-    in property<bool> ready;
-    in property<bool> busy;
-    private property<int> elapsed: 0;
-    changed busy => { root.elapsed = 0; }
-    Timer { running: root.busy; interval: 1s; triggered => { root.elapsed += 1; } }
-    in-out property<string> note: "Reading Windows hotspot…";
-    in property<[Client]> clients;
-    in-out property<string> selected: "";
-
+    callback copy-text(string);
+    callback save-prefs();
+    callback refresh-qr();
+    callback cancel-start();
+    callback validate(string, string) -> string;
+    callback validate-dhcp(string, string, string, string) -> string;
     callback power(bool);
-    in property<bool> admin;
     callback elevate();
-    callback save(string,string,int,bool,bool);
-    in property<bool> keep-band;
-    in property<bool> held;
-    private property<bool> edit-keep;
-    private property<bool> can-keep: !root.edit-mobile && (root.edit-band == 1 || root.edit-band == 2);
-    in property<bool> mobile;
-    private property<bool> edit-mobile;
-    in property<bool> restoring;
-    callback policy(string,string,int);
-    in property<string> ssid: "HotSoul";
-    in property<string> password;
-    in property<int> band;
-    in property<int> target-band;
-    
-    property<int> edit-band;
-    property<string> error;
-    property<[string]> bands: ["Auto", "2.4 GHz", "5 GHz", "Compat"];
-    property<float> progress: page == 0 ? 0 : 1;
-    animate progress { duration: root.motion ? 240ms : 0ms; easing: cubic-bezier(0.22,0.75,0.24,1); }
-    changed progress => { root.resize(round(340 + 360 * root.progress)); }
-    public function open(next: int) {
-        
-        pass.revealed = false;
-        if next == 2 && !ready { return; }
-        if next == 2 {
-            name.value = ssid; pass.value = password;
-            edit-keep = keep-band; edit-mobile = sharing ? !direct : mobile; edit-band = target-band;  error = "";
+    callback save(string, string, int, bool, bool);
+    callback policy(string, string, int);
+
+    in property <image> plot;
+    in property <image> qr-image;
+    in-out property <bool> hotspot-graph: true;
+    in property <string> peak: "—";
+    in property <string> adapter: "Measuring…";
+    in property <string> down: "—";
+    in property <string> up: "—";
+    in-out property <int> page: 0;
+    property <int> content: 2;
+
+    in property <[string]> sources: ["Automatic"];
+    in-out property <string> choice: "Automatic";
+    in property <string> live-source;
+    in property <string> info;
+    in-out property <bool> custom: false;
+    in-out property <string> first: "100";
+    in-out property <string> last: "180";
+    in-out property <string> hours: "12";
+    in-out property <string> dns: "1.1.1.1";
+
+    in property <bool> restricted;
+    in property <bool> npcap;
+    private property <bool> unavailable: !root.sharing && (root.custom ? !root.npcap : root.restricted);
+    in property <bool> sharing;
+    in property <bool> direct;
+    in property <string> radio;
+    in property <bool> ready;
+    in property <bool> busy;
+    in-out property <int> pending-action: 0;
+    private property <int> elapsed: 0;
+    private property <int> uptime: 0;
+    private property <int> up-min: Math.floor(root.uptime / 60);
+    private property <int> up-sec: Math.mod(root.uptime, 60);
+    private property <string> uptime-text:
+        (root.up-min < 10 ? "0" : "") + root.up-min + ":" + (root.up-sec < 10 ? "0" : "") + root.up-sec;
+    private property <bool> pulse: false;
+    private property <bool> slide: false;
+    private property <bool> breathe: false;
+    private property <bool> show-quick-copy: root.password != "" && !root.busy;
+    changed sharing => {
+        root.uptime = 0;
+        root.breathe = false;
+    }
+    changed busy => {
+        root.elapsed = 0;
+        root.pulse = false;
+        root.slide = false;
+        if !root.busy {
+            root.pending-action = 0;
         }
-        if next != 0 { content = next; }
+    }
+    Timer { running: root.busy; interval: 1s; triggered => { root.elapsed += 1; } }
+    Timer { running: root.busy; interval: 350ms; triggered => { root.pulse = !root.pulse; } }
+    Timer { running: root.busy; interval: 650ms; triggered => { root.slide = !root.slide; } }
+    Timer { running: root.sharing; interval: 1s; triggered => { root.uptime += 1; } }
+    Timer { running: root.sharing; interval: 1400ms; triggered => { root.breathe = !root.breathe; } }
+    in-out property <string> note: "Reading Windows hotspot…";
+    in property <[Client]> clients;
+    in-out property <string> selected: "";
+
+    in property <bool> admin;
+    in property <bool> keep-band;
+    in property <bool> held;
+    private property <bool> edit-keep;
+    private property <bool> can-keep: !root.edit-mobile && (root.edit-band == 1 || root.edit-band == 2);
+    in property <bool> mobile;
+    private property <bool> edit-mobile;
+    in property <bool> restoring;
+    in property <string> ssid: "HotSoul";
+    in property <string> password;
+    in property <int> band;
+    in property <int> target-band;
+
+    property <int> edit-band;
+    property <string> error;
+    property <string> dhcp-error;
+    property <bool> copied;
+    property <[string]> bands: ["Auto", "2.4 GHz", "5 GHz", "Compat"];
+
+    Timer {
+        running: root.copied;
+        interval: 1500ms;
+        triggered => { root.copied = false; }
+    }
+
+    property <float> progress: root.page == 0 ? 0 : 1;
+    animate progress { duration: 220ms; easing: cubic-bezier(0.22, 1, 0.36, 1); }
+    changed progress => {
+        root.resize(round(360 + 380 * root.progress));
+    }
+
+    public function open(next: int) {
+        if root.content == 3 && next != 3 {
+            root.save-prefs();
+        }
+        pass.revealed = false;
+        root.copied = false;
+        if next == 1 && root.clients.length > 0 && root.selected == "" {
+            root.selected = root.clients[0].mac;
+        }
+        if next == 3 {
+            root.dhcp-error = root.validate-dhcp(root.first, root.last, root.hours, root.dns);
+        }
+        if next == 4 {
+            root.refresh-qr();
+        }
+        if next == 2 {
+            name.value = ssid;
+            pass.value = password;
+            edit-keep = keep-band;
+            edit-mobile = sharing ? !direct : mobile;
+            edit-band = target-band;
+            error = "";
+        }
+        if next != 0 {
+            content = next;
+        }
         page = next;
     }
+
+    function submit-save() {
+        root.error = root.validate(name.value, pass.value);
+        if root.error == "" {
+            if root.sharing {
+                root.error = "Turn off sharing first.";
+            } else if !root.ready {
+                root.error = "Still reading Windows hotspot…";
+            } else if !root.busy {
+                root.save(name.value, pass.value, root.edit-band, root.edit-mobile, root.can-keep && root.edit-keep);
+            }
+        }
+    }
+
+    // Escape closes the active drawer.
+    FocusScope {
+        width: parent.width;
+        height: parent.height;
+        key-pressed(event) => {
+            if event.text == Key.Escape && root.page != 0 {
+                root.open(0);
+                return accept;
+            }
+            return reject;
+        }
+    }
+
+    // Crisp outer border around the frameless window.
     Rectangle {
-        x: 0px; y: 0px; width: parent.width; height: 44px;
-        Image { source: @image-url("wifi.svg"); width: 23px; height: 23px; x: 18px; }
-        Label { x: 49px; text: "HotSoul"; font-weight: 600; font-size: 16px; }
-        Hint { x: 123px; text: root.busy ? (root.elapsed == 0 ? "Working…" : "Working · " + root.elapsed + " s") : root.sharing ? "Close to tray" : root.admin ? "Admin" : "Windows"; font-size: 12px; }
+        x: 0px;
+        y: 0px;
+        width: parent.width;
+        height: parent.height;
+        border-width: 1px;
+        border-color: #2e333d;
+        background: transparent;
+    }
+
+    // Titlebar (40px)
+    Rectangle {
+        x: 1px;
+        y: 1px;
+        width: parent.width - 2px;
+        height: 39px;
+        background: #1b1e24;
+        Image {
+            source: @image-url("wifi.svg");
+            width: 18px;
+            height: 18px;
+            x: 16px;
+            y: 11px;
+        }
+        Label {
+            x: 41px;
+            y: 0px;
+            height: 39px;
+            text: "HotSoul";
+            font-weight: 600;
+            font-size: 14px;
+            color: #f2f4f7;
+        }
+        Pill {
+            x: 104px;
+            y: 10px;
+            width: root.busy ? 104px : root.sharing ? 92px : root.admin ? 54px : 68px;
+            caption: root.busy
+                ? (root.elapsed == 0 ? "Working…" : "Working · " + root.elapsed + "s")
+                : root.sharing
+                ? "Live · " + root.uptime-text
+                : root.admin
+                ? "Admin"
+                : "Standard";
+            fill: root.busy ? #22364a : root.sharing ? #1a3229 : #262a33;
+            text-color: root.busy ? #8bc0f0 : root.sharing ? #5ee2ab : #9aa3b0;
+        }
         TouchArea {
-            x: 0px; width: parent.width - 88px;
-            moved => { if self.pressed { root.drag((self.mouse-x - self.pressed-x)/1px,(self.mouse-y - self.pressed-y)/1px); } }
+            x: 0px;
+            y: 0px;
+            width: parent.width - 76px;
+            height: 39px;
+            pointer-event(event) => {
+                if event.kind == PointerEventKind.down && event.button == PointerEventButton.left {
+                    root.drag-start();
+                } else if event.kind == PointerEventKind.up || event.kind == PointerEventKind.cancel {
+                    root.drag-end();
+                }
+            }
+            moved => {
+                if self.pressed {
+                    root.drag-move();
+                }
+            }
         }
-        Button { x: parent.width - 86px; width: 40px; caption: "—"; plain: true; tapped => { root.minimize(); } }
-        Button { x: parent.width - 44px; width: 40px; caption: "×"; plain: true; tapped => { root.exit(); } }
-        Rule { y: 43px; }
+        ActionButton {
+            x: parent.width - 74px;
+            y: 0px;
+            width: 36px;
+            height: 39px;
+            plain: true;
+            caption: "—";
+            hover-bg: #2a2f3a;
+            tapped => { root.minimize(); }
+        }
+        ActionButton {
+            x: parent.width - 38px;
+            y: 0px;
+            width: 36px;
+            height: 39px;
+            plain: true;
+            caption: "×";
+            hover-bg: #4a262b;
+            tapped => { root.exit(); }
+        }
+        Rule { y: 38px; width: parent.width; }
     }
+
+    // Left Primary Dashboard (360px)
     Rectangle {
-        x: 0px; y: 44px; width: 340px; height: 444px;
-        Label { x: 20px; y: 27px; width: 220px; text: root.ssid; font-size: 25px; font-weight: 650; }
-        Toggle { x: 276px; y: 34px; on: root.sharing; controlled: true; opacity: root.unavailable || root.busy || !root.ready ? 0.55 : 1; animate opacity { duration: 120ms; } requested => { if root.unavailable {root.open(3);} else if !root.admin && !root.sharing {root.open(3); root.note = "Run as administrator to start sharing.";} else if root.ready && !root.busy {root.power(!root.sharing);} } speed: root.motion ? 170ms : 0ms; }
-        Hint { x: 21px; y: 64px; width: 303px; text: root.restoring ? "Off   ·   Wi-Fi Direct" : !root.sharing ? (root.busy && !root.ready ? "Starting   ·   " : "Off   ·   ") + (root.mobile ? "Mobile Hotspot" : "Wi-Fi Direct") + "   /   " + root.bands[root.target-band] : root.direct ? "Active · " + root.radio : "Active · Mobile Hotspot · " + root.bands[root.band]; }
-        Hint { x: 21px; y: 85px; width: 302px; font-size: 12px; color: #b1cde1; text: root.busy ? root.note : root.held && root.note == "Ready" ? "Wi-Fi band held until exit · Change in settings" : root.unavailable ? (root.custom ? "Rust router requires Npcap" : "Windows ICS restricted by policy") : root.sharing && root.live-source != "" && root.note == "Sharing enabled" ? root.live-source + "   ·   " + root.info : root.note; }
-        Image { x: 20px; y: 103px; width: 300px; height: 72px; source: root.plot; image-fit: fill; }
-        Hint { x: 21px; y: 181px; width: 298px; text: "PC traffic   ·   " + root.adapter; font-size: 12px; }
-        for title[i] in ["Download","Upload"] : Rectangle {
-            x: 21px + i*170px; y: 214px; width: 145px; height: 58px;
-            Hint { x: 0px; y: 0px; text: title; }
-            Label { x: 0px; y: 21px; text: i == 0 ? root.down : root.up; font-size: 21px; font-weight: 600; }
-        }
-        Rectangle { x: 169px; y: 216px; width: 1px; height: 48px; background: #41444a; }
-        for idx in [0,1,2,3] : Rule { x: 20px; y: 285px + idx*49px; width: 300px; }
-        for item[i] in ["Devices","Hotspot settings","Internet & DHCP"] : MenuRow {
-            x: 10px; width: 320px; y: 287px + i*49px;
-            caption: item; active: root.page == i+1;
-            badge: i == 0 ? "" + root.clients.length : "";
-            glyph: i == 0 ? @image-url("device.svg") : i == 1 ? @image-url("wifi.svg") : @image-url("settings.svg");
-            tapped => {root.open(root.page == i+1 ? 0 : i+1);}
-        }
-    }
-    Rectangle {
-        x: 340px; y: 44px; width: 360px; height: 444px;
-        background: #26282c; visible: root.progress > 0;
-        Rectangle { x: 0px; width: 1px; background: #3b3f45; }
+        x: 1px;
+        y: 40px;
+        width: 358px;
+        height: 479px;
+        background: #1e2127;
+
+        // Restrained 2px live accent bar across the top edge.
         Rectangle {
-            x: 22px + (1 - root.progress)*16px; width: 316px;
-            Label { x: 0px; y: 19px; font-size: 21px; font-weight: 650;
-                text: root.content == 1 ? "Devices" : root.content == 2 ? "Hotspot settings" : "Internet & DHCP"; }
+            x: 0px;
+            y: 0px;
+            width: parent.width;
+            height: 2px;
+            background: root.busy ? #5b9bd5 : root.sharing ? #34c78a : transparent;
+            animate background { duration: 220ms; easing: ease-out; }
+        }
+
+        // Hero status line with colored dot + breathing live halo
+        Rectangle {
+            x: 17px;
+            y: 19px;
+            width: 14px;
+            height: 14px;
+            border-radius: 7px;
+            background: #34c78a;
+            opacity: root.sharing ? (root.breathe ? 0.32 : 0.12) : 0;
+            animate opacity { duration: 1300ms; easing: ease-in-out; }
+        }
+        Rectangle {
+            x: 20px;
+            y: 22px;
+            width: 8px;
+            height: 8px;
+            border-radius: 4px;
+            background: root.busy
+                ? (root.pulse ? #9bc9f2 : #5b9bd5)
+                : root.sharing
+                ? #34c78a
+                : root.unavailable
+                ? #e06c75
+                : #636b78;
+            animate background { duration: 200ms; easing: ease-out; }
+        }
+        Hint {
+            x: 34px;
+            y: 17px;
+            width: 236px;
+            height: 18px;
+            font-size: 12px;
+            color: root.busy
+                ? (root.pending-action == 2 || root.sharing ? #f0b97a : #8bc0f0)
+                : root.sharing
+                ? #93e4c1
+                : #9aa3b0;
+            animate color { duration: 200ms; easing: ease-out; }
+            text: root.restoring
+                ? "Off · Wi-Fi Direct"
+                : root.busy
+                ? (root.pending-action == 2 || root.sharing ? "Stopping · " : "Starting · ") + (root.mobile ? "Mobile Hotspot" : "Wi-Fi Direct") + " · " + root.bands[root.target-band]
+                : !root.sharing
+                ? "Off · " + (root.mobile ? "Mobile Hotspot" : "Wi-Fi Direct") + " · " + root.bands[root.target-band]
+                : root.direct
+                ? "Active · " + root.radio
+                : "Active · Mobile Hotspot · " + root.bands[root.band];
+        }
+
+        // SSID title + prominent PowerSwitch
+        Label {
+            x: 19px;
+            y: 38px;
+            width: 244px;
+            height: 30px;
+            text: root.ssid;
+            font-size: 22px;
+            font-weight: 700;
+            color: #ffffff;
+        }
+        PowerSwitch {
+            x: 286px;
+            y: 38px;
+            on: root.sharing;
+            busy: root.busy;
+            pulse: root.pulse;
+            disabled: root.unavailable || !root.ready;
+            requested => {
+                if root.unavailable {
+                    root.open(3);
+                } else if !root.admin && !root.sharing {
+                    root.open(3);
+                    root.note = "Run as administrator to start sharing.";
+                } else if !root.ready && !root.busy {
+                    root.note = "Still reading Windows hotspot…";
+                } else if !root.busy {
+                    root.pending-action = root.sharing ? 2 : 1;
+                    root.power(!root.sharing);
+                }
+            }
+        }
+
+        // Feedback / info line + quick-copy & QR buttons
+        Hint {
+            x: 20px;
+            y: 71px;
+            width: root.show-quick-copy ? 196px : 318px;
+            height: 18px;
+            font-size: 12px;
+            color: root.unavailable
+                ? #e06c75
+                : root.note == "Settings saved"
+                ? #5ee2ab
+                : root.busy || root.sharing
+                ? #8ab8e6
+                : #8e97a6;
+            text: root.busy
+                ? (root.pending-action == 2 || root.sharing ? "Stopping hotspot…" : "Working on your request…")
+                : root.held && root.note == "Ready"
+                ? "Wi-Fi band held until exit"
+                : root.unavailable
+                ? (root.custom ? "Rust router requires Npcap" : "Windows ICS restricted by policy")
+                : root.sharing && root.live-source != "" && root.note == "Sharing enabled"
+                ? root.live-source + " · " + root.info
+                : root.note;
+        }
+        if root.show-quick-copy : ActionButton {
+            x: 222px;
+            y: 69px;
+            width: 40px;
+            height: 22px;
+            font-size: 11px;
+            hover-bg: #2a3340;
+            caption: "QR";
+            text-color: root.page == 4 ? #8bc0f0 : #c5d2e3;
+            tapped => { root.open(root.page == 4 ? 0 : 4); }
+        }
+        if root.show-quick-copy : ActionButton {
+            x: 267px;
+            y: 69px;
+            width: 72px;
+            height: 22px;
+            font-size: 11px;
+            hover-bg: #2a3340;
+            caption: root.copied ? "✓ Copied" : "Copy pass";
+            text-color: root.copied ? #5ee2ab : #c5d2e3;
+            tapped => {
+                root.copy-text(root.password);
+                root.copied = true;
+            }
+        }
+
+        // Reserved status/callout slot (working progress, admin elevation, or unavailable config)
+        if root.busy : Rectangle {
+            x: 19px;
+            y: 94px;
+            width: 320px;
+            height: 32px;
+            border-radius: 6px;
+            clip: true;
+            background: #1d2938;
+            border-width: 1px;
+            border-color: #385a7c;
             Rectangle {
-                visible: root.content == 2;
-                Hint { x: 0px; y: 64px; text: "Network name"; }
-                name := Field { y: 86px; }
-                Hint { x: 0px; y: 136px; text: "Password"; }
-                pass := Field { y: 158px; secret: true; }
-                Hint { x: 0px; y: 205px; text: "Hotspot technology"; }
-                for technology[i] in ["Wi-Fi Direct", "Mobile Hotspot"] : Button {
-                    x: i*162px; y: 228px; width: 154px; caption: technology;
-                    primary: root.edit-mobile == (i == 1);
-                    tapped => { if !root.busy && !root.sharing {
-                        root.edit-mobile = i == 1;
-                        if root.edit-mobile && root.edit-band == 3 {root.edit-band = 0;}
-                        root.error = "";
-                    } }
+                x: 10px;
+                y: 11px;
+                width: 8px;
+                height: 8px;
+                border-radius: 4px;
+                background: root.pulse ? #9bc9f2 : #5b9bd5;
+                animate background { duration: 250ms; easing: ease-out; }
+            }
+            Label {
+                x: 24px;
+                y: 0px;
+                width: root.pending-action == 1 ? 196px : 248px;
+                height: 30px;
+                text: root.note;
+                font-size: 12px;
+                color: #dbeafe;
+            }
+            Label {
+                x: root.pending-action == 1 ? 222px : 274px;
+                y: 0px;
+                width: 34px;
+                height: 30px;
+                horizontal-alignment: right;
+                text: root.elapsed == 0 ? "…" : root.elapsed + "s";
+                font-size: 11.5px;
+                font-weight: 600;
+                color: #8bc0f0;
+            }
+            if root.pending-action == 1 : ActionButton {
+                x: 262px;
+                y: 4px;
+                width: 52px;
+                height: 22px;
+                font-size: 10.5px;
+                plain: true;
+                hover-bg: #2b3f57;
+                text-color: #c7dcf3;
+                caption: "Cancel";
+                tapped => { root.cancel-start(); }
+            }
+            // Smooth indeterminate progress glide
+            Rectangle {
+                y: parent.height - 2px;
+                x: root.slide ? parent.width - 88px : 0px;
+                width: 88px;
+                height: 2px;
+                border-radius: 1px;
+                background: #5b9bd5;
+                animate x { duration: 650ms; easing: ease-in-out; }
+            }
+        }
+        if !root.busy && !root.admin && !root.sharing && !root.unavailable : Rectangle {
+            x: 19px;
+            y: 94px;
+            width: 320px;
+            height: 32px;
+            border-radius: 6px;
+            background: #202733;
+            border-width: 1px;
+            border-color: #314761;
+            Label {
+                x: 10px;
+                width: 226px;
+                height: 32px;
+                text: "Admin needed to start sharing";
+                font-size: 12px;
+                color: #c5dcf3;
+            }
+            ActionButton {
+                x: 244px;
+                y: 4px;
+                width: 68px;
+                height: 24px;
+                primary: true;
+                caption: "Elevate";
+                tapped => { if !root.busy { root.elevate(); } }
+            }
+        }
+        if !root.busy && root.unavailable : Rectangle {
+            x: 19px;
+            y: 94px;
+            width: 320px;
+            height: 32px;
+            border-radius: 6px;
+            background: #2f1e22;
+            border-width: 1px;
+            border-color: #5e3137;
+            Label {
+                x: 10px;
+                width: (!root.custom && root.npcap && !root.mobile) ? 186px : 218px;
+                height: 32px;
+                text: root.custom ? "Npcap required for Rust router" : "Windows ICS restricted";
+                font-size: 12px;
+                color: #f4b6bc;
+            }
+            ActionButton {
+                x: (!root.custom && root.npcap && !root.mobile) ? 198px : 234px;
+                y: 4px;
+                width: (!root.custom && root.npcap && !root.mobile) ? 114px : 78px;
+                height: 24px;
+                font-size: 11.5px;
+                danger: true;
+                caption: (!root.custom && root.npcap && !root.mobile) ? "Use Rust router" : "Configure";
+                tapped => {
+                    if !root.custom && root.npcap && !root.mobile {
+                        root.custom = true;
+                        root.save-prefs();
+                        root.note = "Switched to Rust router";
+                    } else {
+                        root.open(3);
+                    }
                 }
-                Hint { x: 0px; y: 280px; text: "Hotspot band"; }
-                for b[i] in root.bands : Button {
-                    visible: !root.edit-mobile || i < 3;
-                    x: i*(root.edit-mobile ? 107px : 80px); width: root.edit-mobile ? 102px : 76px; y: 302px; caption: b;
-                    primary: root.edit-band == i; tapped => {if !root.sharing && !root.busy {root.edit-band = i;}}
+            }
+        }
+
+        // Recessed dual-trace Traffic Module
+        Rectangle {
+            x: 19px;
+            y: 130px;
+            width: 320px;
+            height: 114px;
+            border-radius: 8px;
+            background: #1a1d23;
+            border-width: 1px;
+            border-color: #2a2f39;
+            Hint {
+                x: 10px;
+                y: 3px;
+                width: root.sharing && root.direct ? 166px : 224px;
+                height: 18px;
+                font-size: 11px;
+                color: #8a94a4;
+                text: root.sharing && root.direct && root.hotspot-graph
+                    ? "Hotspot traffic"
+                    : "PC traffic · " + root.adapter;
+            }
+            if root.sharing && root.direct : ActionButton {
+                x: 180px;
+                y: 3px;
+                width: 58px;
+                height: 18px;
+                font-size: 10px;
+                plain: true;
+                hover-bg: #252b35;
+                text-color: #8bc0f0;
+                caption: root.hotspot-graph ? "Show PC" : "Hotspot";
+                tapped => {
+                    root.hotspot-graph = !root.hotspot-graph;
+                    root.save-prefs();
                 }
-                if root.can-keep && !root.sharing && root.error == "" : Rectangle {
-                    x: 0px; y: 343px; height: 25px; width: 316px;
-                    Hint { x: 0px; text: "Keep PC on " + root.bands[root.edit-band] + " until exit"; }
-                    Toggle { x: 271px; y: 1px; controlled: true; on: root.edit-keep;
-                        requested => {if !root.busy {root.edit-keep = !root.edit-keep;}} }
+            }
+            Hint {
+                x: 236px;
+                y: 3px;
+                width: 74px;
+                height: 18px;
+                font-size: 11px;
+                color: #7d8797;
+                horizontal-alignment: right;
+                text: root.peak;
+            }
+            Image {
+                x: 1px;
+                y: 23px;
+                width: 318px;
+                height: 84px;
+                source: root.plot;
+                image-fit: fill;
+            }
+        }
+
+        // Download & Upload readouts
+        Rectangle {
+            x: 20px;
+            y: 256px;
+            width: 152px;
+            height: 50px;
+            Rectangle { x: 0px; y: 5px; width: 7px; height: 7px; border-radius: 3.5px; background: #5b9bd5; }
+            Hint { x: 13px; y: 0px; height: 16px; font-size: 12px; text: "Download"; }
+            Label { x: 0px; y: 20px; width: 152px; height: 28px; text: root.down; font-size: 20px; font-weight: 600; color: #f4f6f9; }
+        }
+        Rectangle { x: 179px; y: 260px; width: 1px; height: 42px; background: #2e333d; }
+        Rectangle {
+            x: 196px;
+            y: 256px;
+            width: 144px;
+            height: 50px;
+            Rectangle { x: 0px; y: 5px; width: 7px; height: 7px; border-radius: 3.5px; background: #7d8b9c; }
+            Hint { x: 13px; y: 0px; height: 16px; font-size: 12px; text: "Upload"; }
+            Label { x: 0px; y: 20px; width: 144px; height: 28px; text: root.up; font-size: 20px; font-weight: 600; color: #f4f6f9; }
+        }
+
+        Rule { x: 20px; y: 316px; width: 318px; }
+
+        // 3 Informative Navigation Rows
+        MenuRow {
+            x: 11px;
+            y: 325px;
+            width: 336px;
+            caption: "Devices";
+            badge: "" + root.clients.length;
+            badge-active: root.clients.length > 0;
+            active: root.page == 1;
+            glyph: @image-url("device.svg");
+            tapped => { root.open(root.page == 1 ? 0 : 1); }
+        }
+        MenuRow {
+            x: 11px;
+            y: 375px;
+            width: 336px;
+            caption: "Hotspot settings";
+            summary: (root.mobile ? "Mobile" : "Direct") + " · " + root.bands[root.target-band];
+            active: root.page == 2;
+            glyph: @image-url("wifi.svg");
+            tapped => { root.open(root.page == 2 ? 0 : 2); }
+        }
+        MenuRow {
+            x: 11px;
+            y: 425px;
+            width: 336px;
+            caption: "Internet & DHCP";
+            summary: (root.sharing && root.live-source != "" ? root.live-source : root.choice) + (root.custom ? " · Router" : " · ICS");
+            active: root.page == 3;
+            glyph: @image-url("settings.svg");
+            tapped => { root.open(root.page == 3 ? 0 : 3); }
+        }
+        // Single gliding active sidebar indicator across the 3 nav rows
+        Rectangle {
+            x: 11px;
+            y: root.page == 2 ? 385px : root.page == 3 ? 435px : 335px;
+            width: 3px;
+            height: 26px;
+            border-radius: 2px;
+            background: #5b9bd5;
+            opacity: (root.page >= 1 && root.page <= 3) ? 1 : 0;
+            animate y { duration: 220ms; easing: cubic-bezier(0.22, 1, 0.36, 1); }
+            animate opacity { duration: 150ms; easing: ease-out; }
+        }
+    }
+
+    // Right Detail Drawer (380px)
+    Rectangle {
+        x: 359px;
+        y: 40px;
+        width: 380px;
+        height: 479px;
+        background: #1b1e24;
+        clip: true;
+        visible: root.progress > 0.005;
+
+        Rectangle { x: 0px; y: 0px; width: 1px; height: parent.height; background: #2e333d; }
+
+        Rectangle {
+            x: 22px + (1 - root.progress) * 18px;
+            y: 0px;
+            width: 336px;
+            height: 479px;
+            opacity: clamp(root.progress * 1.25 - 0.1, 0, 1);
+
+            // Consistent Drawer Header
+            Label {
+                x: 0px;
+                y: 15px;
+                width: 296px;
+                height: 30px;
+                font-size: 19px;
+                font-weight: 700;
+                color: #f4f6f9;
+                text: root.content == 1 ? "Devices" : root.content == 2 ? "Hotspot settings" : root.content == 4 ? "Join with QR" : "Internet & DHCP";
+            }
+            ActionButton {
+                x: 306px;
+                y: 15px;
+                width: 30px;
+                height: 30px;
+                plain: true;
+                caption: "×";
+                font-size: 17px;
+                text-color: #9aa3b0;
+                hover-bg: #2a2f3a;
+                tapped => { root.open(0); }
+            }
+
+            // Panel 1: Devices
+            Rectangle {
+                opacity: root.content == 1 ? 1 : 0;
+                y: root.content == 1 ? 0px : 8px;
+                visible: root.content == 1;
+                width: 336px;
+                height: 479px;
+                animate opacity { duration: 170ms; easing: ease-out; }
+                animate y { duration: 190ms; easing: cubic-bezier(0.22, 1, 0.36, 1); }
+                Hint {
+                    x: 0px;
+                    y: 52px;
+                    height: 18px;
+                    text: !root.sharing
+                        ? "Hotspot is off"
+                        : root.clients.length == 0
+                        ? "Waiting for devices…"
+                        : root.clients.length + (root.clients.length == 1 ? " connected device" : " connected devices");
                 }
-                Hint { visible: !root.can-keep || root.sharing || root.error != ""; x: 0px; y: 348px; font-size: 12px;
-                    color: root.error == "" ? #b3b9c0 : #e3aba6;
-                    text: root.error != "" ? root.error : root.sharing ? "Switch off to change settings" : root.edit-mobile ? (root.restricted ? "Windows policy restricts Mobile Hotspot" : root.custom ? "Saving switches routing to Windows ICS" : "Windows manages DHCP and sharing") : root.edit-band == 3 ? "Up to 4 tries, then falls back to 2.4 GHz" : root.edit-band == 0 ? "Windows chooses the channel" : "Starting restarts Wi-Fi. Stop restores settings."; }
-                Rule { y: 375px; }
-                Button { x: 125px; width: 91px; y: 389px; caption: "Cancel"; tapped => {root.open(0);} }
-                Button { x: 225px; width: 91px; y: 389px; caption: "Save"; primary: true;
-                    tapped => {
-                        root.error = root.validate(name.value,pass.value);
-                        if root.error == "" {
-                            if root.sharing {root.error = "Turn off sharing first.";}
-                            else if root.ready && !root.busy { root.save(name.value,pass.value,root.edit-band,root.edit-mobile,root.can-keep && root.edit-keep); }
+                Rectangle {
+                    x: 0px;
+                    y: 76px;
+                    width: 336px;
+                    height: 164px;
+                    border-radius: 8px;
+                    background: #15171b;
+                    border-width: 1px;
+                    border-color: #2a2f39;
+                    if root.clients.length == 0 : Hint {
+                        x: 20px;
+                        y: 62px;
+                        width: 296px;
+                        height: 40px;
+                        horizontal-alignment: center;
+                        wrap: word-wrap;
+                        color: #7d8797;
+                        text: root.sharing
+                            ? "Devices appear here once they connect and get an address."
+                            : "Turn on the hotspot to inspect and manage connected devices.";
+                    }
+                    dev-list := Flickable {
+                        x: 4px;
+                        y: 4px;
+                        width: 328px;
+                        height: 156px;
+                        content-height: max(self.height, root.clients.length * 50px);
+                        content-width: self.width;
+                        for device[i] in root.clients : DeviceRow {
+                            x: 0px;
+                            y: i * 50px;
+                            width: root.clients.length > 3 ? 320px : 328px;
+                            ip: device.ip;
+                            mac: device.mac;
+                            name: device.name;
+                            speed: device.speed;
+                            rate: device.rate;
+                            chosen: root.selected == device.mac;
+                            locked: root.busy;
+                            pick => { root.selected = device.mac; }
+                        }
+                    }
+                    if root.clients.length > 3 : Rectangle {
+                        x: parent.width - 6px;
+                        y: 4px - dev-list.content-y * (156px / dev-list.content-height);
+                        width: 3px;
+                        height: 156px * (156px / dev-list.content-height);
+                        background: #5b6575;
+                        border-radius: 2px;
+                    }
+                }
+
+                if root.clients.length > 0 && root.selected == "" : Rectangle {
+                    x: 0px;
+                    y: 252px;
+                    width: 336px;
+                    height: 114px;
+                    border-radius: 8px;
+                    background: #20242c;
+                    border-width: 1px;
+                    border-color: #2c313b;
+                    Hint {
+                        x: 20px;
+                        y: 40px;
+                        width: 296px;
+                        height: 34px;
+                        horizontal-alignment: center;
+                        wrap: word-wrap;
+                        text: "Select a device above to apply a speed cap or block IPv4 traffic.";
+                    }
+                }
+
+                for device in root.clients : card := Rectangle {
+                    opacity: root.selected == device.mac ? 1 : 0;
+                    visible: root.selected == device.mac;
+                    property <Client> dev: device;
+                    x: 0px;
+                    y: 252px;
+                    width: 336px;
+                    height: 116px;
+                    border-radius: 8px;
+                    background: #21252c;
+                    border-width: 1px;
+                    border-color: #2e333d;
+                    animate opacity { duration: 150ms; easing: ease-out; }
+                    Label {
+                        x: 12px;
+                        y: 10px;
+                        width: 196px;
+                        height: 18px;
+                        font-size: 14px;
+                        font-weight: 600;
+                        text: card.dev.name != "" ? card.dev.name : (card.dev.ip == "" ? "Pending address" : card.dev.ip);
+                    }
+                    Hint {
+                        x: 12px;
+                        y: 28px;
+                        width: 196px;
+                        height: 16px;
+                        font-size: 11px;
+                        text: card.dev.rate == -1 ? "IPv4 traffic blocked" : card.dev.rate == 0 ? "No speed limit" : card.dev.rate + " Mbps cap active";
+                    }
+                    ActionButton {
+                        x: 218px;
+                        y: 12px;
+                        width: 106px;
+                        height: 30px;
+                        danger: card.dev.rate != -1;
+                        primary: card.dev.rate == -1;
+                        disabled: root.busy;
+                        caption: card.dev.rate == -1 ? "Unblock" : "Block IPv4";
+                        tapped => {
+                            if !root.busy {
+                                root.policy(card.dev.mac, card.dev.ip, card.dev.rate == -1 ? 0 : -1);
+                            }
+                        }
+                    }
+                    Hint { x: 12px; y: 54px; height: 16px; font-size: 11.5px; text: "Download cap (Mbps)"; }
+                    Rectangle {
+                        x: 12px;
+                        y: 74px;
+                        width: 312px;
+                        height: 32px;
+                        border-radius: 6px;
+                        background: #15171b;
+                        border-width: 1px;
+                        border-color: #2a2f39;
+                        for speed[i] in [1, 5, 10, 25, 50, 0] : SegButton {
+                            x: 2px + i * 51.5px;
+                            y: 2px;
+                            width: 49.5px;
+                            height: 28px;
+                            caption: speed == 0 ? "Off" : "" + speed;
+                            selected: card.dev.rate == speed;
+                            disabled: root.busy;
+                            tapped => {
+                                if !root.busy && card.dev.rate != speed {
+                                    root.policy(card.dev.mac, card.dev.ip, speed);
+                                }
+                            }
                         }
                     }
                 }
-            }
-            Rectangle {
-                visible: root.content == 1;
-                Hint { x: 0px; y: 61px; text: !root.sharing ? "Hotspot off" : root.clients.length == 0 ? "Waiting for devices…" : "Connected devices"; }
-                Flickable {
-                    x: 0px; y: 84px; height: 96px; width: parent.width;
-                    content-height: max(self.height, root.clients.length * 32px);
-                    content-width: self.width;
-                    for device[i] in root.clients : ChoiceRow {
-                        x: 0px; y: 32px*i; height: 31px; width: 310px;
-                        caption: (device.ip == "" ? "Pending" : device.ip) + "    " + device.mac;
-                        chosen: root.selected == device.mac;
-                        locked: root.busy;
-                        pick => { root.selected = device.mac; }
-                    }
+
+                Hint {
+                    x: 0px;
+                    y: 378px;
+                    width: 336px;
+                    height: 34px;
+                    font-size: 11px;
+                    color: #848e9e;
+                    wrap: word-wrap;
+                    text: root.custom
+                        ? "Router caps cover upload and download combined until the router stops."
+                        : "Admin access required for IPv4 rules. A speed cap replaces a block.";
                 }
-                if root.clients.length > 0 && root.selected == "" : Hint { x: 0px; y: 195px; text: "Select a device to manage access."; }
-                for device in root.clients : Rectangle {
-                    visible: root.selected == device.mac;
-                    property<Client> dev: device;
-                    Label { x: 0px; y: 195px; text: parent.dev.rate == -1 ? "IPv4 block applied" : parent.dev.rate == 0 ? "No limit" : parent.dev.rate + " Mbps limit"; }
-                    Button { x: 202px; y: 187px; width: 112px; caption: parent.dev.rate == -1 ? "Unblock" : "Block IPv4";
-                        tapped => {if !root.busy {root.policy(parent.dev.mac,parent.dev.ip,parent.dev.rate == -1 ? 0 : -1);}} }
-                    Hint { x: 0px; y: 231px; text: "Download cap  ·  Mbps"; }
-                    for speed[i] in [1,5,10,25,50,0] : Button {
-                        x: i*53px; y: 257px; width: 49px; caption: speed == 0 ? "Off" : "" + speed;
-                        primary: parent.dev.rate == speed;
-                        tapped => {if !root.busy && parent.dev.rate != speed {root.policy(parent.dev.mac,parent.dev.ip,speed);}}
-                    }
-                }
-                Hint { x: 0px; y: 315px; width: 314px; wrap: word-wrap; text: root.custom ? "Router limits cover upload and download combined. Rules last until you stop the router." : "Administrator access required for IPv4 rules. Rules clear on disconnect or exit. A limit replaces a block."; }
             }
+
+            // Panel 2: Hotspot settings
             Rectangle {
-                visible: root.content == 3;
-                Hint { x: 0px; y: 54px; text: root.sharing ? "Sharing from" : "Share internet from"; }
+                opacity: root.content == 2 ? 1 : 0;
+                y: root.content == 2 ? 0px : 8px;
+                visible: root.content == 2;
+                width: 336px;
+                height: 479px;
+                animate opacity { duration: 170ms; easing: ease-out; }
+                animate y { duration: 190ms; easing: cubic-bezier(0.22, 1, 0.36, 1); }
+
+                Hint { x: 0px; y: 56px; height: 18px; text: "Network name"; }
+                name := Field {
+                    x: 0px;
+                    y: 76px;
+                    width: 336px;
+                    accepted => { root.submit-save(); }
+                }
+
+                Hint { x: 0px; y: 122px; height: 18px; text: "Password"; }
+                pass := Field {
+                    x: 0px;
+                    y: 142px;
+                    width: 336px;
+                    secret: true;
+                    copyable: true;
+                    copied: root.copied;
+                    copy-clicked => {
+                        root.copy-text(pass.value);
+                        root.copied = true;
+                    }
+                    accepted => { root.submit-save(); }
+                }
+
+                Hint { x: 0px; y: 188px; height: 18px; text: "Technology"; }
                 Rectangle {
-                    y: 75px; height: 108px; background: #1d2024; border-radius: 7px;
+                    x: 0px;
+                    y: 208px;
+                    width: 336px;
+                    height: 36px;
+                    border-radius: 7px;
+                    background: #15171b;
+                    border-width: 1px;
+                    border-color: #2a2f39;
+                    opacity: root.sharing || root.busy ? 0.45 : 1;
+                    animate opacity { duration: 150ms; easing: ease-out; }
+                    // Sliding pill highlight
+                    Rectangle {
+                        x: root.edit-mobile ? 169px : 3px;
+                        y: 3px;
+                        width: 164px;
+                        height: 30px;
+                        border-radius: 5px;
+                        background: #2d465f;
+                        border-width: 1px;
+                        border-color: #4a78a3;
+                        animate x { duration: 200ms; easing: cubic-bezier(0.22, 1, 0.36, 1); }
+                    }
+                    for technology[i] in ["Wi-Fi Direct", "Mobile Hotspot"] : SegButton {
+                        x: 3px + i * 166px;
+                        y: 3px;
+                        width: 164px;
+                        track-pill: true;
+                        caption: technology;
+                        selected: root.edit-mobile == (i == 1);
+                        disabled: root.sharing || root.busy;
+                        tapped => {
+                            if !root.busy && !root.sharing {
+                                root.edit-mobile = i == 1;
+                                if root.edit-mobile && root.edit-band == 3 {
+                                    root.edit-band = 0;
+                                }
+                                root.error = "";
+                            }
+                        }
+                    }
+                }
+
+                Hint { x: 0px; y: 256px; height: 18px; text: "Band"; }
+                Rectangle {
+                    x: 0px;
+                    y: 276px;
+                    width: 336px;
+                    height: 36px;
+                    border-radius: 7px;
+                    background: #15171b;
+                    border-width: 1px;
+                    border-color: #2a2f39;
+                    opacity: root.sharing || root.busy ? 0.45 : 1;
+                    animate opacity { duration: 150ms; easing: ease-out; }
+                    // Sliding pill highlight
+                    Rectangle {
+                        x: 3px + root.edit-band * (root.edit-mobile ? 111px : 83px);
+                        y: 3px;
+                        width: root.edit-mobile ? 108px : 80px;
+                        height: 30px;
+                        border-radius: 5px;
+                        background: #2d465f;
+                        border-width: 1px;
+                        border-color: #4a78a3;
+                        animate x, width { duration: 200ms; easing: cubic-bezier(0.22, 1, 0.36, 1); }
+                    }
+                    for b[i] in root.bands : SegButton {
+                        visible: !root.edit-mobile || i < 3;
+                        x: 3px + i * (root.edit-mobile ? 111px : 83px);
+                        y: 3px;
+                        width: root.edit-mobile ? 108px : 80px;
+                        track-pill: true;
+                        caption: b;
+                        selected: root.edit-band == i;
+                        disabled: root.sharing || root.busy;
+                        tapped => {
+                            if !root.sharing && !root.busy {
+                                root.edit-band = i;
+                            }
+                        }
+                    }
+                }
+
+                if root.can-keep && !root.sharing && root.error == "" : Rectangle {
+                    x: 0px;
+                    y: 326px;
+                    width: 336px;
+                    height: 28px;
+                    Hint {
+                        x: 0px;
+                        width: 280px;
+                        height: 28px;
+                        color: #cbd2dc;
+                        text: "Keep PC on " + root.bands[root.edit-band] + " until exit";
+                    }
+                    MiniToggle {
+                        x: 296px;
+                        y: 3px;
+                        on: root.edit-keep;
+                        requested => { if !root.busy { root.edit-keep = !root.edit-keep; } }
+                    }
+                }
+
+                Hint {
+                    visible: !root.can-keep || root.sharing || root.error != "" || !root.ready;
+                    x: 0px;
+                    y: 328px;
+                    width: 336px;
+                    height: 44px;
+                    font-size: 12px;
+                    wrap: word-wrap;
+                    color: root.error == "" ? #9aa3b0 : #f0959c;
+                    text: root.error != ""
+                        ? root.error
+                        : !root.ready && !root.sharing
+                        ? "Reading Windows hotspot…"
+                        : root.sharing
+                        ? "Turn off sharing to change hotspot settings."
+                        : root.edit-mobile
+                        ? (root.restricted ? "Windows policy restricts Mobile Hotspot." : root.custom ? "Saving switches sharing mode to Windows ICS." : "Windows manages DHCP and sharing.")
+                        : root.edit-band == 3
+                        ? "Tries up to 4 times, then falls back to 2.4 GHz."
+                        : root.edit-band == 0
+                        ? "Windows chooses the channel automatically."
+                        : "Starting restarts Wi-Fi. Stopping restores settings.";
+                }
+
+                Rule { x: 0px; y: 416px; width: 336px; }
+                ActionButton {
+                    x: 146px;
+                    y: 429px;
+                    width: 90px;
+                    caption: "Cancel";
+                    tapped => { root.open(0); }
+                }
+                ActionButton {
+                    x: 244px;
+                    y: 429px;
+                    width: 92px;
+                    caption: "Save";
+                    primary: true;
+                    tapped => { root.submit-save(); }
+                }
+            }
+
+            // Panel 3: Internet & DHCP
+            Rectangle {
+                opacity: root.content == 3 ? 1 : 0;
+                y: root.content == 3 ? 0px : 8px;
+                visible: root.content == 3;
+                width: 336px;
+                height: 479px;
+                animate opacity { duration: 170ms; easing: ease-out; }
+                animate y { duration: 190ms; easing: cubic-bezier(0.22, 1, 0.36, 1); }
+
+                Hint { x: 0px; y: 52px; height: 18px; text: root.sharing ? "Sharing from" : "Share internet from"; }
+                Rectangle {
+                    x: 0px;
+                    y: 74px;
+                    width: 336px;
+                    height: 112px;
+                    border-radius: 8px;
+                    background: #15171b;
+                    border-width: 1px;
+                    border-color: #2a2f39;
                     sources-list := Flickable {
-                        x: 3px; y: 3px; width: parent.width - 6px; height: 102px;
-                        content-height: max(self.height,root.sources.length * 34px);
+                        x: 4px;
+                        y: 4px;
+                        width: 328px;
+                        height: 104px;
+                        content-height: max(self.height, root.sources.length * 34px);
                         content-width: self.width;
-                        for source[i] in root.sources : ChoiceRow {
-                            x: 0px; y: 34px*i; width: 304px;
+                        for source[i] in root.sources : SourceRow {
+                            x: 0px;
+                            y: i * 34px;
+                            width: root.sources.length > 3 ? 320px : 328px;
                             caption: source;
                             chosen: source == (root.sharing && root.live-source != "" ? root.live-source : root.choice);
                             locked: root.sharing || root.busy;
-                            pick => { root.choice = source; }
+                            pick => {
+                                root.choice = source;
+                                root.save-prefs();
+                            }
                         }
                     }
                     if root.sources.length > 3 : Rectangle {
-                        x: parent.width - 5px; y: 3px - sources-list.content-y * (102px / sources-list.content-height);
-                        width: 3px; height: 102px * (102px / sources-list.content-height); background: #8794a1; border-radius: 2px;
+                        x: parent.width - 6px;
+                        y: 4px - sources-list.content-y * (104px / sources-list.content-height);
+                        width: 3px;
+                        height: 104px * (104px / sources-list.content-height);
+                        background: #5b6575;
+                        border-radius: 2px;
                     }
                 }
-                Hint { x: 0px; y: 193px; text: "Sharing mode"; }
-                Button { x: 0px; y: 216px; width: 154px; caption: "Windows ICS"; primary: !root.custom; tapped => { if !root.sharing && !root.busy {root.custom = false;} } }
-                Button { x: 162px; y: 216px; width: 154px; caption: "Rust router"; primary: root.custom; opacity: root.mobile ? 0.45 : 1; tapped => {if !root.sharing && !root.busy {if root.mobile {root.open(2);root.error = "Choose Wi-Fi Direct for Rust routing";} else {root.custom = true;}}} }
-                if !root.custom : Rectangle {
-                    Hint { x: 0px; y: 257px; width: 315px; height: 65px; wrap: word-wrap; text: root.restricted ? "Domain policy restricts ICS. Use Rust router only on authorized networks." : root.mobile ? "Mobile Hotspot uses Windows ICS. Select Wi-Fi Direct in Hotspot settings for Rust DHCP." : root.sharing ? root.info : "Windows manages leases. Your selection applies when you start sharing."; }
-                    Rule { y: 326px; }
-                    Label { x: 0px; y: 343px; text: "Interface motion"; }
-                    Toggle { x: 271px; y: 341px; on <=> root.motion; }
+
+                Hint { x: 0px; y: 198px; height: 18px; text: "Sharing mode"; }
+                Rectangle {
+                    x: 0px;
+                    y: 218px;
+                    width: 336px;
+                    height: 36px;
+                    border-radius: 7px;
+                    background: #15171b;
+                    border-width: 1px;
+                    border-color: #2a2f39;
+                    opacity: root.sharing || root.busy ? 0.45 : 1;
+                    animate opacity { duration: 150ms; easing: ease-out; }
+                    // Sliding pill highlight
+                    Rectangle {
+                        x: root.custom ? 169px : 3px;
+                        y: 3px;
+                        width: 164px;
+                        height: 30px;
+                        border-radius: 5px;
+                        background: #2d465f;
+                        border-width: 1px;
+                        border-color: #4a78a3;
+                        animate x { duration: 200ms; easing: cubic-bezier(0.22, 1, 0.36, 1); }
+                    }
+                    SegButton {
+                        x: 3px;
+                        y: 3px;
+                        width: 164px;
+                        track-pill: true;
+                        caption: "Windows ICS";
+                        selected: !root.custom;
+                        disabled: root.sharing || root.busy;
+                        tapped => {
+                            if !root.sharing && !root.busy {
+                                root.custom = false;
+                                root.save-prefs();
+                            }
+                        }
+                    }
+                    SegButton {
+                        x: 169px;
+                        y: 3px;
+                        width: 164px;
+                        track-pill: true;
+                        caption: "Rust router";
+                        selected: root.custom;
+                        opacity: root.mobile ? 0.45 : 1;
+                        disabled: root.sharing || root.busy;
+                        tapped => {
+                            if !root.sharing && !root.busy {
+                                if root.mobile {
+                                    root.open(2);
+                                    root.error = "Choose Wi-Fi Direct for Rust router.";
+                                } else {
+                                    root.custom = true;
+                                    root.save-prefs();
+                                }
+                            }
+                        }
+                    }
                 }
+
+                if !root.custom : Hint {
+                    x: 0px;
+                    y: 268px;
+                    width: 336px;
+                    height: 70px;
+                    font-size: 12px;
+                    wrap: word-wrap;
+                    color: root.restricted ? #f0959c : #9aa3b0;
+                    text: root.restricted
+                        ? "Domain policy restricts Windows ICS. Use Rust router only on authorized networks."
+                        : root.mobile
+                        ? "Mobile Hotspot uses Windows ICS. Select Wi-Fi Direct in Hotspot settings for Rust router."
+                        : root.sharing
+                        ? root.info
+                        : "Windows manages address leases. Your selection applies when sharing starts.";
+                }
+
                 if root.custom : Rectangle {
-                    Hint { x: 0px; y: 258px; text: "Start"; }
-                    Hint { x: 72px; y: 258px; text: "End"; }
-                    Hint { x: 144px; y: 258px; text: "Hours"; }
-                    Hint { x: 215px; y: 258px; text: "DNS IPv4"; }
-                    Field { x: 0px; y: 279px; width: 65px; value <=> root.first; }
-                    Field { x: 72px; y: 279px; width: 65px; value <=> root.last; }
-                    Field { x: 144px; y: 279px; width: 64px; value <=> root.hours; }
-                    Field { x: 215px; y: 279px; width: 101px; value <=> root.dns; }
-                    if root.sharing || root.busy : TouchArea { y: 279px; height: 38px; }
-                    Hint { x: 0px; y: 320px; width: 315px; height: 63px; wrap: word-wrap; text: !root.npcap ? "Npcap is missing. Install Npcap to start the Rust router." : "192.168.213.1 · Rust DHCP + IPv4 NAT. Use only on authorized networks."; }
+                    x: 0px;
+                    y: 266px;
+                    width: 336px;
+                    height: 132px;
+                    Hint { x: 0px; y: 0px; height: 18px; font-size: 11.5px; text: "Start"; }
+                    Hint { x: 76px; y: 0px; height: 18px; font-size: 11.5px; text: "End"; }
+                    Hint { x: 152px; y: 0px; height: 18px; font-size: 11.5px; text: "Hours"; }
+                    Hint { x: 228px; y: 0px; height: 18px; font-size: 11.5px; text: "DNS IPv4"; }
+                    Field {
+                        x: 0px;
+                        y: 20px;
+                        width: 68px;
+                        value <=> root.first;
+                        edited => {
+                            root.dhcp-error = root.validate-dhcp(root.first, root.last, root.hours, root.dns);
+                            root.save-prefs();
+                        }
+                        accepted => {
+                            root.dhcp-error = root.validate-dhcp(root.first, root.last, root.hours, root.dns);
+                            root.save-prefs();
+                        }
+                    }
+                    Field {
+                        x: 76px;
+                        y: 20px;
+                        width: 68px;
+                        value <=> root.last;
+                        edited => {
+                            root.dhcp-error = root.validate-dhcp(root.first, root.last, root.hours, root.dns);
+                            root.save-prefs();
+                        }
+                        accepted => {
+                            root.dhcp-error = root.validate-dhcp(root.first, root.last, root.hours, root.dns);
+                            root.save-prefs();
+                        }
+                    }
+                    Field {
+                        x: 152px;
+                        y: 20px;
+                        width: 68px;
+                        value <=> root.hours;
+                        edited => {
+                            root.dhcp-error = root.validate-dhcp(root.first, root.last, root.hours, root.dns);
+                            root.save-prefs();
+                        }
+                        accepted => {
+                            root.dhcp-error = root.validate-dhcp(root.first, root.last, root.hours, root.dns);
+                            root.save-prefs();
+                        }
+                    }
+                    Field {
+                        x: 228px;
+                        y: 20px;
+                        width: 108px;
+                        value <=> root.dns;
+                        edited => {
+                            root.dhcp-error = root.validate-dhcp(root.first, root.last, root.hours, root.dns);
+                            root.save-prefs();
+                        }
+                        accepted => {
+                            root.dhcp-error = root.validate-dhcp(root.first, root.last, root.hours, root.dns);
+                            root.save-prefs();
+                        }
+                    }
+                    if root.sharing || root.busy : TouchArea { x: 0px; y: 20px; width: 336px; height: 36px; }
+                    Hint {
+                        x: 0px;
+                        y: 66px;
+                        width: 336px;
+                        height: 60px;
+                        font-size: 12px;
+                        wrap: word-wrap;
+                        color: !root.npcap || root.dhcp-error != "" ? #f0959c : #9aa3b0;
+                        text: !root.npcap
+                            ? "Npcap is not installed. Install Npcap to start the Rust router."
+                            : root.dhcp-error != ""
+                            ? root.dhcp-error
+                            : "Gateway 192.168.213.1 · Rust DHCP & IPv4 NAT. Changes save automatically.";
+                    }
                 }
             }
-            if root.content != 2 && !root.admin && !root.unavailable : Button { x: 0px; width: 191px; y: 389px; caption: "Run as administrator"; tapped => { if !root.busy {root.elevate();} } }
-            if root.content != 2 : Button { x: 225px; width: 91px; y: 389px; caption: "Done"; primary: true; tapped => {root.open(0);} }
+
+            // Panel 4: Wi-Fi QR code
+            Rectangle {
+                opacity: root.content == 4 ? 1 : 0;
+                y: root.content == 4 ? 0px : 8px;
+                visible: root.content == 4;
+                width: 336px;
+                height: 479px;
+                animate opacity { duration: 170ms; easing: ease-out; }
+                animate y { duration: 190ms; easing: cubic-bezier(0.22, 1, 0.36, 1); }
+
+                Hint {
+                    x: 0px;
+                    y: 56px;
+                    width: 336px;
+                    height: 20px;
+                    horizontal-alignment: center;
+                    text: "Scan with your phone camera to connect";
+                }
+                Rectangle {
+                    x: 70px;
+                    y: 94px;
+                    width: 196px;
+                    height: 196px;
+                    border-radius: 12px;
+                    background: #ffffff;
+                    Image {
+                        x: 8px;
+                        y: 8px;
+                        width: 180px;
+                        height: 180px;
+                        source: root.qr-image;
+                        image-fit: contain;
+                    }
+                }
+                Label {
+                    x: 0px;
+                    y: 306px;
+                    width: 336px;
+                    height: 26px;
+                    horizontal-alignment: center;
+                    font-size: 16px;
+                    font-weight: 700;
+                    text: root.ssid;
+                }
+                Hint {
+                    x: 0px;
+                    y: 332px;
+                    width: 336px;
+                    height: 20px;
+                    horizontal-alignment: center;
+                    color: #8e97a6;
+                    text: root.password == "" ? "Open network" : "WPA2 Wi-Fi network";
+                }
+            }
+
+            // Shared Footer for Panels 1, 3 & 4
+            if root.content != 2 : Rule { x: 0px; y: 416px; width: 336px; }
+            if (root.content == 1 || root.content == 3) && !root.admin && !root.unavailable : ActionButton {
+                x: 0px;
+                y: 429px;
+                width: 176px;
+                caption: "Run as administrator";
+                tapped => { if !root.busy { root.elevate(); } }
+            }
+            if root.content == 4 && root.password != "" : ActionButton {
+                x: 0px;
+                y: 429px;
+                width: 148px;
+                caption: root.copied ? "✓ Password copied" : "Copy password";
+                text-color: root.copied ? #5ee2ab : #eef1f5;
+                tapped => {
+                    root.copy-text(root.password);
+                    root.copied = true;
+                }
+            }
+            if root.content != 2 : ActionButton {
+                x: 244px;
+                y: 429px;
+                width: 92px;
+                caption: "Done";
+                primary: true;
+                tapped => {
+                    if root.content == 3 {
+                        root.save-prefs();
+                    }
+                    root.open(0);
+                }
+            }
         }
     }
 }

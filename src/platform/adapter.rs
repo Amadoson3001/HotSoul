@@ -33,6 +33,25 @@ pub fn addresses() -> Vec<(u32, Ipv4Addr, u8)> {
         result
     }
 }
+pub(super) fn is_wifi_direct(desc: &[u16]) -> bool {
+    const NEEDLE: [u16; 12] = [
+        b'W' as u16,
+        b'i' as u16,
+        b'-' as u16,
+        b'F' as u16,
+        b'i' as u16,
+        b' ' as u16,
+        b'D' as u16,
+        b'i' as u16,
+        b'r' as u16,
+        b'e' as u16,
+        b'c' as u16,
+        b't' as u16,
+    ];
+    let len = desc.iter().position(|&c| c == 0).unwrap_or(desc.len());
+    desc[..len].windows(NEEDLE.len()).any(|w| w == NEEDLE)
+}
+
 pub fn sources() -> Vec<Source> {
     let ips = addresses();
     let mut table = null_mut();
@@ -47,7 +66,7 @@ pub fn sources() -> Vec<Source> {
             .filter_map(|r| {
                 if r.OperStatus != 1
                     || r.Type == 24
-                    || String::from_utf16_lossy(&r.Description).contains("Wi-Fi Direct")
+                    || is_wifi_direct(&r.Description)
                     || !ips.iter().any(|(i, a, _)| {
                         *i == r.InterfaceIndex && !a.is_link_local() && !a.is_loopback()
                     })

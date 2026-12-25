@@ -20,43 +20,107 @@ use std::{
 pub type Mac = [u8; 6];
 pub const GW: Ip = Ip::new(192, 168, 213, 1);
 #[derive(Default)]
+struct FxHasher(u64);
+impl std::hash::Hasher for FxHasher {
+    #[inline]
+    fn write(&mut self, mut bytes: &[u8]) {
+        const K: u64 = 0x517c_c1b7_2722_0a95;
+        while bytes.len() >= 8 {
+            let word = u64::from_ne_bytes(bytes[..8].try_into().unwrap());
+            self.0 = (self.0.rotate_left(5) ^ word).wrapping_mul(K);
+            bytes = &bytes[8..];
+        }
+        if bytes.len() >= 4 {
+            let word = u32::from_ne_bytes(bytes[..4].try_into().unwrap()) as u64;
+            self.0 = (self.0.rotate_left(5) ^ word).wrapping_mul(K);
+            bytes = &bytes[4..];
+        }
+        for &b in bytes {
+            self.0 = (self.0.rotate_left(5) ^ b as u64).wrapping_mul(K);
+        }
+    }
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.0
+    }
+}
+#[derive(Default, Clone, Copy)]
+struct FxBuildHasher;
+impl std::hash::BuildHasher for FxBuildHasher {
+    type Hasher = FxHasher;
+    #[inline]
+    fn build_hasher(&self) -> Self::Hasher {
+        FxHasher::default()
+    }
+}
+type FxHashMap<K, V> = HashMap<K, V, FxBuildHasher>;
+
+const ETH_HDR: usize = 14;
+const MAX_POOL: usize = 64;
+
+#[derive(Default)]
 struct Link {
-    input: Option<Vec<u8>>,
+    input: Vec<u8>,
+    has_input: bool,
     output: Vec<Vec<u8>>,
+    pool: Vec<Vec<u8>>,
     tx_limit: Option<usize>,
 }
-struct Rx(Vec<u8>);
-struct Tx<'a>(&'a mut Vec<Vec<u8>>);
-impl phy::RxToken for Rx {
+struct Rx<'a>(&'a [u8]);
+struct Tx<'a> {
+    output: &'a mut Vec<Vec<u8>>,
+    pool: &'a mut Vec<Vec<u8>>,
+}
+impl phy::RxToken for Rx<'_> {
     fn consume<R, F: FnOnce(&[u8]) -> R>(self, f: F) -> R {
-        f(&self.0)
+        f(self.0)
     }
 }
 impl phy::TxToken for Tx<'_> {
     fn consume<R, F: FnOnce(&mut [u8]) -> R>(self, n: usize, f: F) -> R {
-        let mut b = vec![0; n];
-        let r = f(&mut b);
-        self.0.push(b);
+        let mut b = self
+            .pool
+            .pop()
+            .unwrap_or_else(|| Vec::with_capacity(ETH_HDR + n));
+        b.clear();
+        b.resize(ETH_HDR + n, 0);
+        let r = f(&mut b[ETH_HDR..]);
+        self.output.push(b);
         r
     }
 }
 impl Device for Link {
-    type RxToken<'a> = Rx;
+    type RxToken<'a> = Rx<'a>;
     type TxToken<'a> = Tx<'a>;
     fn capabilities(&self) -> phy::DeviceCapabilities {
         let mut c = phy::DeviceCapabilities::default();
         c.medium = Medium::Ip;
         c.max_transmission_unit = 1500;
+        // IPv4 RX checksum is already verified in Gateway::input_at.
+        c.checksum.ipv4 = phy::Checksum::Tx;
         c
     }
-    fn receive(&mut self, _: Tick) -> Option<(Rx, Tx<'_>)> {
-        Some((Rx(self.input.take()?), Tx(&mut self.output)))
+    fn receive(&mut self, _: Tick) -> Option<(Rx<'_>, Tx<'_>)> {
+        if !self.has_input {
+            return None;
+        }
+        self.has_input = false;
+        Some((
+            Rx(&self.input),
+            Tx {
+                output: &mut self.output,
+                pool: &mut self.pool,
+            },
+        ))
     }
     fn transmit(&mut self, _: Tick) -> Option<Tx<'_>> {
         if self.tx_limit.is_some_and(|max| self.output.len() >= max) {
             return None;
         }
-        Some(Tx(&mut self.output))
+        Some(Tx {
+            output: &mut self.output,
+            pool: &mut self.pool,
+        })
     }
 }
 fn stack(ip: Ip) -> (Interface, Link) {
@@ -174,8 +238,19 @@ impl Stream {
             self.connected = true;
             stats.tcp_opened += 1;
         }
-        if s.can_recv() {
-            s.recv(|buf| transfer(self.wan.write(buf))).unwrap()?;
+        for _ in 0..2 {
+            if !s.can_recv() {
+                break;
+            }
+            let moved = s
+                .recv(|buf| {
+                    let (n, status) = transfer(self.wan.write(buf));
+                    (n, status.map(|_| n))
+                })
+                .unwrap()?;
+            if moved == 0 {
+                break;
+            }
         }
         if matches!(s.state(), tcp::State::CloseWait | tcp::State::LastAck)
             && !s.can_recv()
@@ -184,23 +259,31 @@ impl Stream {
             self.wan.shutdown(Shutdown::Write)?;
             self.fin = true;
         }
-        if s.can_send() {
-            let eof = s
+        for _ in 0..2 {
+            if !s.can_send() {
+                break;
+            }
+            let (moved, eof) = s
                 .send(|buf| {
                     let r = self.wan.read(buf);
                     let eof = matches!(r, Ok(0));
                     let (n, status) = transfer(r);
                     stats.tcp_reply_bytes += n as u64;
-                    (n, status.map(|_| eof))
+                    (n, status.map(|_| (n, eof)))
                 })
                 .unwrap()?;
             if eof {
-                s.close()
+                s.close();
+                break;
+            }
+            if moved == 0 {
+                break;
             }
         }
         Ok(())
     }
 }
+#[inline]
 fn transfer(r: io::Result<usize>) -> (usize, io::Result<()>) {
     match r {
         Ok(n) => (n, Ok(())),
@@ -210,19 +293,32 @@ fn transfer(r: io::Result<usize>) -> (usize, io::Result<()>) {
 }
 struct Client {
     mac: Mac,
+    name: String,
     expiry: Instant,
     rate: i32,
     credit: f64,
     last: Instant,
+    window_rx: u64,
+    window_tx: u64,
+    rx_bps: u32,
+    tx_bps: u32,
+    rate_at: Instant,
 }
 impl Client {
+    #[cfg(test)]
     fn allow(&mut self, n: usize) -> bool {
+        self.allow_at(n, Instant::now())
+    }
+    #[inline]
+    fn allow_at(&mut self, n: usize, now: Instant) -> bool {
         if self.rate <= 0 {
             return self.rate == 0;
         }
         let speed = self.rate as f64 * 125000.;
-        self.credit = (self.credit + self.last.elapsed().as_secs_f64() * speed).min(speed * 0.1);
-        self.last = Instant::now();
+        self.credit = (self.credit
+            + now.saturating_duration_since(self.last).as_secs_f64() * speed)
+            .min(speed * 0.1);
+        self.last = now;
         if self.credit < n as f64 {
             return false;
         }
@@ -248,29 +344,35 @@ pub struct Gateway {
     wan: Uplink,
     pool: Pool,
     leases: Leases,
-    policies: HashMap<Mac, i32>,
-    clients: HashMap<Ip, Client>,
-    udp: HashMap<Flow, (UdpSocket, Instant)>,
-    tcp: HashMap<Flow, Stream>,
+    policies: FxHashMap<Mac, i32>,
+    clients: FxHashMap<Ip, Client>,
+    udp: FxHashMap<Flow, (UdpSocket, Instant)>,
+    tcp: FxHashMap<Flow, Stream>,
     iface: Interface,
     link: Link,
     set: SocketSet<'static>,
     start: Instant,
+    next_expiry_check: Instant,
     frames: Vec<Vec<u8>>,
 }
+#[inline]
+fn fill_ethernet(frame: &mut [u8], dst: Mac, src: Mac, kind: u16) {
+    frame[0..6].copy_from_slice(&dst);
+    frame[6..12].copy_from_slice(&src);
+    frame[12..14].copy_from_slice(&kind.to_be_bytes());
+}
 fn ethernet(dst: Mac, src: Mac, kind: u16, data: &[u8]) -> Vec<u8> {
-    let mut b = Vec::with_capacity(14 + data.len());
+    let mut b = Vec::with_capacity(ETH_HDR + data.len());
     b.extend(dst);
     b.extend(src);
     b.extend(kind.to_be_bytes());
     b.extend(data);
     b
 }
-fn datagram(src: Addr, dst: Addr, data: &[u8]) -> Vec<u8> {
+fn fill_datagram(buf: &mut [u8], src: Addr, dst: Addr, data: &[u8]) {
     let n = 28 + data.len();
-    let mut b = vec![0; n];
-    b[0] = 0x45;
-    let mut ip = Ipv4Packet::new_unchecked(&mut b[..]);
+    buf[0] = 0x45;
+    let mut ip = Ipv4Packet::new_unchecked(&mut buf[..n]);
     ip.set_total_len(n as u16);
     ip.set_hop_limit(64);
     ip.set_next_header(IpProtocol::Udp);
@@ -283,6 +385,19 @@ fn datagram(src: Addr, dst: Addr, data: &[u8]) -> Vec<u8> {
     udp.set_dst_port(dst.port());
     udp.payload_mut().copy_from_slice(data);
     udp.fill_checksum(&(*src.ip()).into(), &(*dst.ip()).into());
+}
+fn datagram_frame(src: Addr, dst: Addr, data: &[u8], pool: &mut Vec<Vec<u8>>) -> Vec<u8> {
+    let total = ETH_HDR + 28 + data.len();
+    let mut b = pool.pop().unwrap_or_else(|| Vec::with_capacity(total));
+    b.clear();
+    b.resize(total, 0);
+    fill_datagram(&mut b[ETH_HDR..], src, dst, data);
+    b
+}
+#[cfg(test)]
+fn datagram(src: Addr, dst: Addr, data: &[u8]) -> Vec<u8> {
+    let mut b = vec![0; 28 + data.len()];
+    fill_datagram(&mut b, src, dst, data);
     b
 }
 impl Gateway {
@@ -295,19 +410,25 @@ impl Gateway {
             wan,
             pool,
             leases: Leases::default(),
-            policies: HashMap::new(),
-            clients: HashMap::new(),
-            udp: HashMap::new(),
-            tcp: HashMap::new(),
+            policies: FxHashMap::default(),
+            clients: FxHashMap::default(),
+            udp: FxHashMap::default(),
+            tcp: FxHashMap::default(),
             iface,
             link,
             set: SocketSet::new(vec![]),
             start: Instant::now(),
+            next_expiry_check: Instant::now() + Duration::from_secs(1),
             frames: vec![],
         }
     }
     pub fn clients(&self) -> impl Iterator<Item = (Mac, Ip, i32)> + '_ {
         self.clients.iter().map(|(ip, c)| (c.mac, *ip, c.rate))
+    }
+    pub fn client_info(&self) -> impl Iterator<Item = (Mac, Ip, i32, &str, u32, u32)> + '_ {
+        self.clients
+            .iter()
+            .map(|(ip, c)| (c.mac, *ip, c.rate, c.name.as_str(), c.rx_bps, c.tx_bps))
     }
     fn clear(&mut self, ip: Ip) {
         self.udp.retain(|k, _| *k.source.ip() != ip);
@@ -359,9 +480,14 @@ impl Gateway {
         if r[242] == 5 {
             self.stats.acks += 1;
             let ip = Ip::new(r[16], r[17], r[18], r[19]);
-            let expiry = Instant::now() + Duration::from_secs((self.pool.hours * 3600) as u64);
+            let now = Instant::now();
+            let expiry = now + Duration::from_secs((self.pool.hours * 3600) as u64);
+            let name = self.leases.hostname(mac).unwrap_or_default().to_string();
             if let Some(c) = self.clients.get_mut(&ip).filter(|c| c.mac == mac) {
-                c.expiry = expiry
+                c.expiry = expiry;
+                if !name.is_empty() {
+                    c.name = name;
+                }
             } else {
                 self.remove(mac);
                 self.clear(ip);
@@ -369,20 +495,28 @@ impl Gateway {
                     ip,
                     Client {
                         mac,
+                        name,
                         expiry,
                         rate: self.policies.get(&mac).copied().unwrap_or(0),
                         credit: 0.,
-                        last: Instant::now(),
+                        last: now,
+                        window_rx: 0,
+                        window_tx: 0,
+                        rx_bps: 0,
+                        tx_bps: 0,
+                        rate_at: now,
                     },
                 );
             }
         }
-        self.frames.push(ethernet(
-            [255; 6],
-            self.mac,
-            0x800,
-            &datagram(Addr::new(GW, 67), Addr::new(Ip::BROADCAST, 68), &r),
-        ));
+        let mut frame = datagram_frame(
+            Addr::new(GW, 67),
+            Addr::new(Ip::BROADCAST, 68),
+            &r,
+            &mut self.link.pool,
+        );
+        fill_ethernet(&mut frame, [255; 6], self.mac, 0x0800);
+        self.frames.push(frame);
     }
     fn remove(&mut self, mac: Mac) {
         if let Some(ip) = self
@@ -396,6 +530,9 @@ impl Gateway {
         }
     }
     pub fn input(&mut self, b: &[u8]) {
+        self.input_at(b, Instant::now());
+    }
+    pub fn input_at(&mut self, b: &[u8], now: Instant) {
         if b.len() < 34 || (b[..6] != self.mac && b[..6] != [255; 6]) {
             return;
         }
@@ -454,17 +591,21 @@ impl Gateway {
             return;
         };
         if c.mac != mac
-            || c.expiry <= Instant::now()
+            || c.expiry <= now
             || b[..6] != self.mac
-            || !c.allow(b.len())
+            || !c.allow_at(b.len(), now)
             || ip.hop_limit() == 0
         {
             return;
         }
+        c.window_rx += b.len() as u64;
         if dst == GW && ip.next_header() == IpProtocol::Icmp && data.first() == Some(&8) {
             self.stats.gateway_pings += 1;
-            self.link.input = Some(b[14..14 + ip.total_len() as usize].to_vec());
-            self.poll();
+            let ip_len = ip.total_len() as usize;
+            self.link.input.clear();
+            self.link.input.extend_from_slice(&b[14..14 + ip_len]);
+            self.link.has_input = true;
+            self.poll_at(now);
             return;
         }
         if ip.hop_limit() < 2
@@ -492,12 +633,12 @@ impl Gateway {
                 if s.connect(&k.destination.into()).is_err() {
                     return;
                 }
-                self.udp.insert(k, (s.into(), Instant::now()));
+                self.udp.insert(k, (s.into(), now));
             }
             if let Some((s, t)) = self.udp.get_mut(&k) {
                 if s.send(u.payload()).is_ok() {
                     self.stats.udp_sent += 1;
-                    *t = Instant::now()
+                    *t = now;
                 }
             }
         } else if ip.next_header() == IpProtocol::Tcp {
@@ -535,22 +676,32 @@ impl Gateway {
                     Stream {
                         handle: self.set.add(local),
                         wan: s.into(),
-                        started: Instant::now(),
+                        started: now,
                         connected: false,
                         fin: false,
                     },
                 );
             }
-            self.link.input = Some(b[14..14 + ip.total_len() as usize].to_vec());
-            self.poll();
+            let ip_len = ip.total_len() as usize;
+            self.link.input.clear();
+            self.link.input.extend_from_slice(&b[14..14 + ip_len]);
+            self.link.has_input = true;
+            self.poll_at(now);
         }
     }
-    fn poll(&mut self) {
+    fn poll_at(&mut self, now: Instant) {
         self.iface.poll_ingress_single(
-            Tick::from_millis(self.start.elapsed().as_millis() as i64),
+            Tick::from_millis(now.saturating_duration_since(self.start).as_millis() as i64),
             &mut self.link,
             &mut self.set,
         );
+    }
+    pub fn recycle(&mut self, frames: &mut Vec<Vec<u8>>) {
+        for b in frames.drain(..) {
+            if self.link.pool.len() < MAX_POOL {
+                self.link.pool.push(b);
+            }
+        }
     }
     // A full queue is a signal to poll again, not to park the worker.
     // Sleeping between every two bursts caps even a lossless TCP flow.
@@ -558,7 +709,7 @@ impl Gateway {
         if received >= 128 || sent > 0 {
             None
         } else if self.busy() {
-            Some(Duration::from_millis(1))
+            Some(Duration::from_micros(500))
         } else {
             Some(Duration::from_millis(15))
         }
@@ -567,13 +718,33 @@ impl Gateway {
         !self.tcp.is_empty() || !self.udp.is_empty()
     }
     pub fn tick(&mut self) -> Vec<Vec<u8>> {
-        while let Some(mac) = self
-            .clients
-            .values()
-            .find(|c| c.expiry <= Instant::now())
-            .map(|c| c.mac)
-        {
-            self.remove(mac)
+        let mut out = Vec::new();
+        self.tick_into(&mut out);
+        out
+    }
+    pub fn tick_into(&mut self, out: &mut Vec<Vec<u8>>) {
+        let now = Instant::now();
+        if now >= self.next_expiry_check {
+            self.next_expiry_check = now + Duration::from_secs(1);
+            for c in self.clients.values_mut() {
+                let elapsed = now
+                    .saturating_duration_since(c.rate_at)
+                    .as_secs_f64()
+                    .max(0.001);
+                c.rx_bps = ((c.window_rx as f64 / elapsed).min(u32::MAX as f64)) as u32;
+                c.tx_bps = ((c.window_tx as f64 / elapsed).min(u32::MAX as f64)) as u32;
+                c.window_rx = 0;
+                c.window_tx = 0;
+                c.rate_at = now;
+            }
+            while let Some(mac) = self
+                .clients
+                .values()
+                .find(|c| c.expiry <= now)
+                .map(|c| c.mac)
+            {
+                self.remove(mac)
+            }
         }
         self.tcp.retain(|_, v| {
             let s = self.set.get_mut::<tcp::Socket>(v.handle);
@@ -589,7 +760,7 @@ impl Gateway {
         });
         // smoltcp emits at most one segment per socket per egress pass.
         // Drain the ready window without waiting for another ACK or timer tick.
-        let time = Tick::from_millis(self.start.elapsed().as_millis() as i64);
+        let time = Tick::from_millis(now.saturating_duration_since(self.start).as_millis() as i64);
         let budget = MAX_FRAMES_PER_TICK.saturating_sub(self.frames.len());
         let tcp_budget = if self.udp.is_empty() {
             budget
@@ -604,32 +775,41 @@ impl Gateway {
                 break;
             }
         }
-        let mut buf = [0; 1473];
-        self.udp.retain(|k, (s, t)| {
-            for _ in 0..budget.saturating_sub(self.link.output.len()).min(24) {
-                let Ok(n) = s.recv(&mut buf) else { break };
-                if n <= 1472 {
-                    self.stats.udp_replies += 1;
-                    *t = Instant::now();
-                    self.link
-                        .output
-                        .push(datagram(k.destination, k.source, &buf[..n]));
+        if !self.udp.is_empty() {
+            let mut buf = [0; 1473];
+            self.udp.retain(|k, (s, t)| {
+                for _ in 0..budget.saturating_sub(self.link.output.len()).min(24) {
+                    let Ok(n) = s.recv(&mut buf) else { break };
+                    if n <= 1472 {
+                        self.stats.udp_replies += 1;
+                        *t = now;
+                        self.link.output.push(datagram_frame(
+                            k.destination,
+                            k.source,
+                            &buf[..n],
+                            &mut self.link.pool,
+                        ));
+                    }
                 }
-            }
-            t.elapsed() < Duration::from_secs(120)
-        });
-        for pkt in self.link.output.drain(..) {
-            let dst = Ipv4Packet::new_unchecked(&pkt[..]).dst_addr();
+                now.saturating_duration_since(*t) < Duration::from_secs(120)
+            });
+        }
+        for mut frame in self.link.output.drain(..) {
+            let dst = Ipv4Packet::new_unchecked(&frame[ETH_HDR..]).dst_addr();
             if let Some(c) = self.clients.get_mut(&dst)
-                && c.allow(pkt.len() + 14)
+                && c.allow_at(frame.len(), now)
             {
-                self.frames.push(ethernet(c.mac, self.mac, 0x800, &pkt));
+                c.window_tx += frame.len() as u64;
+                fill_ethernet(&mut frame, c.mac, self.mac, 0x0800);
+                self.frames.push(frame);
+            } else if self.link.pool.len() < MAX_POOL {
+                self.link.pool.push(frame);
             }
         }
         // Pace frames leaving the router so the Wi-Fi Direct driver's TX queue
         // does not overflow on a large TCP window opening.
         let n = self.frames.len().min(MAX_FRAMES_PER_TICK);
-        self.frames.drain(..n).collect()
+        out.extend(self.frames.drain(..n));
     }
 }
 
@@ -784,11 +964,14 @@ mod tests {
         for i in 0..1500 {
             let time = Tick::from_millis(i * 2);
             iface.poll(time, &mut link, &mut set);
-            for p in link.output.drain(..) {
-                g.input(&ethernet(AP, PHONE, 0x800, &p))
+            for mut p in link.output.drain(..) {
+                fill_ethernet(&mut p, AP, PHONE, 0x0800);
+                g.input(&p);
             }
             for p in g.tick() {
-                link.input = Some(p[14..].to_vec());
+                link.input.clear();
+                link.input.extend_from_slice(&p[ETH_HDR..]);
+                link.has_input = true;
                 iface.poll(time, &mut link, &mut set);
             }
             if let Ok((stream, _)) = echo.accept() {
@@ -857,11 +1040,14 @@ mod tests {
         while start.elapsed().as_secs() < 15 {
             let now = Tick::from_millis(start.elapsed().as_millis() as i64);
             iface.poll(now, &mut link, &mut set);
-            for p in link.output.drain(..) {
-                g.input(&ethernet(AP, PHONE, 0x800, &p))
+            for mut p in link.output.drain(..) {
+                fill_ethernet(&mut p, AP, PHONE, 0x0800);
+                g.input(&p);
             }
             for p in g.tick() {
-                link.input = Some(p[14..].to_vec());
+                link.input.clear();
+                link.input.extend_from_slice(&p[ETH_HDR..]);
+                link.has_input = true;
                 iface.poll(now, &mut link, &mut set);
             }
             let s = set.get_mut::<tcp::Socket>(h);
@@ -913,13 +1099,16 @@ mod tests {
         while bytes < SIZE && start.elapsed().as_secs() < 20 {
             let time = Tick::from_millis(start.elapsed().as_millis() as i64);
             iface.poll(time, &mut link, &mut set);
-            for p in link.output.drain(..) {
-                g.input(&ethernet(AP, PHONE, 0x800, &p))
+            for mut p in link.output.drain(..) {
+                fill_ethernet(&mut p, AP, PHONE, 0x0800);
+                g.input(&p);
             }
             let frames = g.tick();
             let delay = g.idle_delay(0, frames.len());
             for p in frames {
-                link.input = Some(p[14..].to_vec());
+                link.input.clear();
+                link.input.extend_from_slice(&p[ETH_HDR..]);
+                link.has_input = true;
                 iface.poll(time, &mut link, &mut set);
                 let sock = set.get_mut::<tcp::Socket>(h);
                 while sock.can_recv() {
