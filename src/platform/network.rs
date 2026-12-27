@@ -78,6 +78,18 @@ fn mobile_only_accepts_supported_band_choices() {
     }
     assert!(mobile_band(3).is_err());
 }
+#[test]
+fn health_labels_distinguish_degraded_and_vpn_loss() {
+    assert_eq!(health_label(3, false), "Connected");
+    assert_eq!(health_label(3, true), "Connected");
+    assert_eq!(health_label(2, false), "Degraded");
+    assert_eq!(health_label(2, true), "Degraded");
+    assert_eq!(health_label(1, false), "No internet");
+    assert_eq!(health_label(0, false), "No internet");
+    assert_eq!(health_label(1, true), "VPN off");
+    assert_eq!(health_label(0, true), "VPN off");
+    assert_eq!(health_label(-1, false), "Checking");
+}
 fn mobile_error(status: Status) -> String {
     match status {
         Status::WiFiDeviceOff => "Turn Wi-Fi on in Windows first.",
@@ -90,13 +102,17 @@ fn mobile_error(status: Status) -> String {
     }
     .into()
 }
+#[derive(Clone)]
 pub enum Command {
+    Repair,
+    Approval(bool),
     Quit,
-    Start(String, Option<super::dhcp::Pool>, i32, bool),
+    Refresh,
+    Start(String, Option<super::dhcp::Pool>, i32, bool, bool),
     Power(bool),
     Save(String, String, i32, bool, bool),
     StopHoldingBand(i32),
-    Policy(String, String, i32),
+    Policy(String, String, i32, Option<hotsoul_core::gateway::Limits>),
 }
 #[derive(Clone, PartialEq, Debug)]
 pub struct Device {
@@ -105,6 +121,45 @@ pub struct Device {
     pub rate: i32,
     pub name: String,
     pub speed: String,
+    pub usage: String,
+    pub limits: hotsoul_core::gateway::Limits,
+}
+fn health_label(level: i32, vpn: bool) -> &'static str {
+    match level {
+        3 => "Connected",
+        2 => "Degraded",
+        1 | 0 if vpn => "VPN off",
+        1 | 0 => "No internet",
+        _ => "Checking",
+    }
+}
+
+fn connectivity(name: &str) -> &'static str {
+    let vpn = super::adapter::SourceKind::detect(name, "", 6, false).is_vpn();
+    let Some(source) = super::adapter::sources()
+        .into_iter()
+        .find(|s| s.name == name)
+    else {
+        return health_label(0, vpn);
+    };
+    let vpn = vpn || source.kind.is_vpn();
+    let Ok(profiles) = NetworkInformation::GetConnectionProfiles() else {
+        return health_label(-1, vpn);
+    };
+    for profile in profiles {
+        if profile
+            .NetworkAdapter()
+            .and_then(|a| a.NetworkAdapterId())
+            .ok()
+            == Some(source.id)
+        {
+            return match profile.GetNetworkConnectivityLevel().map(|n| n.0) {
+                Ok(level) => health_label(level, vpn),
+                Err(_) => health_label(-1, vpn),
+            };
+        }
+    }
+    health_label(0, vpn)
 }
 pub struct Snapshot {
     lan: (String, String, String),
@@ -127,19 +182,29 @@ pub struct Engine {
     cached_ap: Option<(String, String, i32)>,
     held: Option<(i32, super::radio::BandLease)>,
     direct: Option<super::direct::Direct>,
+    saved_ics: Option<super::policies::Rules>,
     rules: HashMap<String, (Ipv4Addr, i32, Rule)>,
 }
 impl Engine {
     pub fn connect() -> Result<Self> {
-        let profile = NetworkInformation::GetInternetConnectionProfile()
-            .or_else(|_| {
-                NetworkInformation::GetConnectionProfiles()?
+        // Some VPN profiles have connectivity but cannot create a tethering manager.
+        // Fall back only for profile discovery. Explicit uplinks stay pinned at start.
+        let manager_for = |p: windows::Networking::Connectivity::ConnectionProfile| {
+            let manager = Manager::CreateFromConnectionProfile(&p).ok()?;
+            manager.GetCurrentAccessPointConfiguration().ok()?;
+            Some(manager)
+        };
+        let manager = NetworkInformation::GetInternetConnectionProfile()
+            .ok()
+            .and_then(manager_for)
+            .or_else(|| {
+                NetworkInformation::GetConnectionProfiles()
+                    .ok()?
                     .into_iter()
-                    .find(|p| p.GetNetworkConnectivityLevel().is_ok_and(|v| v.0 != 0))
-                    .ok_or_else(|| windows::core::Error::from_hresult(windows::core::HRESULT(-1)))
+                    .filter(|p| p.GetNetworkConnectivityLevel().is_ok_and(|v| v.0 != 0))
+                    .find_map(manager_for)
             })
-            .map_err(|_| "No internet profile. Check your connection.")?;
-        let manager = Manager::CreateFromConnectionProfile(&profile)?;
+            .ok_or("No hotspot profile. Check Wi-Fi and internet access.")?;
         Ok(Self {
             manager,
             mobile_source: None,
@@ -147,6 +212,7 @@ impl Engine {
             cached_ap: None,
             held: None,
             direct: None,
+            saved_ics: None,
             rules: HashMap::new(),
         })
     }
@@ -199,7 +265,7 @@ impl Engine {
             devices = ap.devices();
             for d in &mut devices {
                 if let Some((ip, rate, _)) = self.rules.get(&d.mac)
-                    && ip.to_string() == d.ip
+                    && d.ip.parse::<Ipv4Addr>().ok() == Some(*ip)
                 {
                     d.rate = *rate;
                 }
@@ -233,6 +299,8 @@ impl Engine {
                     rate,
                     name: host_name,
                     speed: String::new(),
+                    usage: Default::default(),
+                    limits: Default::default(),
                 });
             }
         }
@@ -240,16 +308,58 @@ impl Engine {
         self.rules.retain(|mac, (ip, _, _)| {
             devices
                 .iter()
-                .any(|d| &d.mac == mac && d.ip == ip.to_string())
+                .any(|d| &d.mac == mac && d.ip.parse::<Ipv4Addr>().ok() == Some(*ip))
         });
-        let (source, details) = self
+        let mut pending_rule = false;
+        if (self.mobile_source.is_some()
+            || self.direct.as_ref().is_some_and(|d| d.server.is_none()))
+            && !devices.is_empty()
+        {
+            if self.saved_ics.is_none() {
+                self.saved_ics = super::policies::Rules::load(false).ok();
+            }
+            if let Some(saved) = &self.saved_ics {
+                for d in &mut devices {
+                    if d.rate != 0 {
+                        continue;
+                    }
+                    let Some((rate, _)) =
+                        super::policies::mac(&d.mac).and_then(|id| saved.entries.get(&id))
+                    else {
+                        continue;
+                    };
+                    if *rate == 0 {
+                        continue;
+                    }
+                    if let Ok(ip) = d.ip.parse::<Ipv4Addr>()
+                        && ip.is_private()
+                        && super::rules::neighbor(&d.mac) == Some(ip)
+                        && let Ok(rule) = Rule::install(ip, *rate)
+                    {
+                        self.rules.insert(d.mac.clone(), (ip, *rate, rule));
+                        d.rate = *rate;
+                    } else {
+                        pending_rule = true;
+                        d.usage = "Rule pending - verify IPv4 lease".into();
+                    }
+                }
+            } else {
+                pending_rule = true;
+            }
+        }
+        let (source, mut details) = self
             .direct
             .as_ref()
             .map(|d| {
                 (
-                    d.source.clone(),
+                    d.server
+                        .as_ref()
+                        .map(|s| s.source_name())
+                        .unwrap_or_else(|| d.source.clone()),
                     if let Some(server) = &d.server {
-                        if server.running() {
+                        if server.offline() {
+                            "Waiting for internet source".to_owned()
+                        } else if server.running() {
                             if server.windows_dhcp {
                                 format!("Windows DHCP · {}", server.gateway)
                             } else {
@@ -273,6 +383,9 @@ impl Engine {
                     },
                 )
             });
+        if pending_rule {
+            details = "Device rule pending".into();
+        }
         let radio = self
             .direct
             .as_ref()
@@ -317,58 +430,95 @@ impl Engine {
         })
     }
     pub fn apply(&mut self, cmd: Command) -> Result<()> {
+        self.apply_pinned(cmd, None)
+    }
+    fn apply_pinned(&mut self, cmd: Command, expected: Option<GUID>) -> Result<()> {
         let m = &self.manager;
-        if matches!(cmd, Command::Start(_, None, _, _) | Command::Power(true))
+        if matches!(cmd, Command::Start(_, None, _, _, _) | Command::Power(true))
             && super::adapter::restricted()
         {
             return Err("Windows ICS restricted by policy.".into());
         }
         match cmd {
-            Command::Quit => return Ok(()),
-            Command::Start(choice, pool, requested, mobile) => {
+            Command::Approval(enabled) => {
+                if self.direct.is_some() || m.TetheringOperationalState()? != State::Off {
+                    return Err("Stop sharing before changing approval.".into());
+                }
+                let mut rules = super::policies::Rules::load(true)?;
+                rules.approval = enabled;
+                rules.save(true)?;
+            }
+            Command::Repair => return Err("No active Wi-Fi Direct session.".into()),
+            Command::Quit | Command::Refresh => return Ok(()),
+            Command::Start(choice, pool, requested, mobile, windows_dhcp) => {
                 if self.direct.is_some() {
                     return Err("Turn off sharing first.".into());
                 }
-                if (self.mobile_source.is_some() || self.cached_ap.is_none() || mobile)
-                    && m.TetheringOperationalState()? != State::Off
-                {
+                if cancelled() {
+                    return Err("Startup cancelled.".into());
+                }
+                if m.TetheringOperationalState()? != State::Off {
                     return Err("Turn off sharing first.".into());
                 }
                 if unsafe { windows_sys::Win32::UI::Shell::IsUserAnAdmin() == 0 } {
                     return Err("Open Network for admin access.".into());
                 }
                 let explicit = !choice.is_empty() && choice != "Automatic";
-                let all_sources = if explicit {
-                    super::adapter::sources()
-                } else {
-                    Vec::new()
-                };
+                let vpn_only = std::env::args().any(|a| a == "--vpn-only");
+                if vpn_only && (!explicit || mobile || pool.is_none()) {
+                    return Err("VPN only requires HotSoul router and a specific VPN.".into());
+                }
                 let (source, resolved_source) = if explicit {
-                    let s = all_sources
+                    let s = super::adapter::sources()
                         .into_iter()
                         .find(|s| s.name == choice)
                         .ok_or("Selected adapter disconnected.")?;
+                    if expected.is_some_and(|id| id != s.id) {
+                        return Err("Original adapter unavailable.".into());
+                    }
+                    if vpn_only && windows_dhcp {
+                        return Err("VPN only requires HotSoul DHCP.".into());
+                    }
+                    if vpn_only
+                        && !matches!(
+                            s.kind,
+                            super::adapter::SourceKind::Vpn | super::adapter::SourceKind::Warp
+                        )
+                    {
+                        return Err("Select a recognized VPN adapter.".into());
+                    }
                     (s.id, Some(s))
-                } else {
-                    let id = NetworkInformation::GetInternetConnectionProfile()?
-                        .NetworkAdapter()?
-                        .NetworkAdapterId()?;
+                } else if !mobile
+                    && pool.is_some()
+                    && let Some(s) = super::adapter::best_source(0)
+                {
+                    (s.id, Some(s))
+                } else if let Ok(id) = NetworkInformation::GetInternetConnectionProfile()
+                    .and_then(|p| p.NetworkAdapter())
+                    .and_then(|a| a.NetworkAdapterId())
+                {
                     let s = super::adapter::sources().into_iter().find(|s| s.id == id);
-                    (id, s)
-                };
-                let (ssid_h, pass_h) = if !mobile && let Some((ssid, pass, _)) = &self.cached_ap {
-                    (HSTRING::from(ssid.as_str()), HSTRING::from(pass.as_str()))
+                    if s.is_none()
+                        && let Some(best) = super::adapter::best_source(0)
+                    {
+                        (best.id, Some(best))
+                    } else {
+                        (id, s)
+                    }
+                } else if let Some(best) = super::adapter::best_source(0) {
+                    (best.id, Some(best))
                 } else {
-                    let c = m.GetCurrentAccessPointConfiguration()?;
-                    let ssid = c.Ssid()?;
-                    let pass = c.Passphrase()?;
-                    self.cached_ap = Some((
-                        ssid.to_string(),
-                        pass.to_string(),
-                        c.Band().unwrap_or(Band::Auto).0,
-                    ));
-                    (ssid, pass)
+                    return Err("No active internet source found.".into());
                 };
+                // Windows settings may have changed since the last idle poll.
+                let c = m.GetCurrentAccessPointConfiguration()?;
+                let ssid_h = c.Ssid()?;
+                let pass_h = c.Passphrase()?;
+                self.cached_ap = Some((
+                    ssid_h.to_string(),
+                    pass_h.to_string(),
+                    c.Band().unwrap_or(Band::Auto).0,
+                ));
                 if mobile {
                     if pool.is_some() {
                         return Err("Mobile Hotspot requires Windows ICS.".into());
@@ -382,7 +532,7 @@ impl Engine {
                                     == Some(source)
                                     && p.GetNetworkConnectivityLevel().is_ok_and(|v| v.0 != 0)
                             })
-                            .ok_or("No Windows profile for this source.")?;
+                            .ok_or("Use Wi-Fi Direct + Rust router for this source.")?;
                         Ok(Manager::CreateFromConnectionProfile(&profile)?)
                     };
                     let manager = if self.mobile_source_id == Some(source)
@@ -408,6 +558,9 @@ impl Engine {
                         config.SetPassphrase(&pass_h)?;
                         manager.ConfigureAccessPointAsync(&config)?.join()?;
                     }
+                    if cancelled() {
+                        return Err("Startup cancelled.".into());
+                    }
                     let result = manager.StartTetheringAsync()?.join()?;
                     let status = result.Status()?;
                     if status != Status::Success {
@@ -419,29 +572,62 @@ impl Engine {
                     return Ok(());
                 }
                 if requested == 3 {
-                    let ap = super::direct::Direct::compatible(
-                        source,
-                        &ssid_h,
-                        &pass_h,
-                        explicit,
-                        pool,
-                        resolved_source,
-                    )?;
+                    let ap = if super::radio::wifi_connected() {
+                        progress("Sharing on current Wi-Fi band…", false);
+                        if pool.is_some() {
+                            super::direct::Direct::publish(
+                                source,
+                                &ssid_h,
+                                &pass_h,
+                                explicit,
+                                pool,
+                                windows_dhcp,
+                                resolved_source,
+                            )?
+                        } else {
+                            super::direct::Direct::start(
+                                source,
+                                ssid_h,
+                                pass_h,
+                                explicit,
+                                resolved_source,
+                            )?
+                        }
+                    } else {
+                        super::direct::Direct::compatible(
+                            source,
+                            &ssid_h,
+                            &pass_h,
+                            explicit,
+                            pool,
+                            windows_dhcp,
+                            resolved_source,
+                        )?
+                    };
                     if !ap.active() {
                         return Err("Windows did not enable sharing.".into());
                     }
                     self.direct = Some(ap);
                     return Ok(());
                 }
-                let lease = match self.held.take() {
-                    Some((band, mut guard)) if band == requested => {
-                        progress("Checking the prepared Wi-Fi adapter…", false);
-                        guard.check_prepared()?;
-                        Some(guard)
+                let lease = if super::radio::wifi_connected() {
+                    // Keep the active Wi-Fi uplink up; share on its current channel.
+                    self.held.take();
+                    if matches!(requested, 1 | 2) {
+                        progress("Sharing on current Wi-Fi band…", false);
                     }
-                    old => {
-                        drop(old);
-                        super::radio::BandLease::acquire(requested)?
+                    None
+                } else {
+                    match self.held.take() {
+                        Some((band, mut guard)) if band == requested => {
+                            progress("Checking the prepared Wi-Fi adapter…", false);
+                            guard.check_prepared()?;
+                            Some(guard)
+                        }
+                        old => {
+                            drop(old);
+                            super::radio::BandLease::acquire(requested)?
+                        }
                     }
                 };
                 let mut ap = if pool.is_some() {
@@ -451,6 +637,7 @@ impl Engine {
                         &pass_h,
                         explicit,
                         pool,
+                        windows_dhcp,
                         resolved_source,
                     )?
                 } else {
@@ -561,28 +748,34 @@ impl Engine {
                     progress("Releasing the Wi-Fi adapter…", false);
                     self.held.take();
                 }
-                if name.trim().is_empty()
-                    || name.len() > 32
-                    || !(8..=63).contains(&pass.len())
-                    || !pass.bytes().all(|b| (32..127).contains(&b))
-                    || !(0..=3).contains(&band)
+                if !crate::validate_credentials(&name, &pass).is_empty() || !(0..=3).contains(&band)
                 {
                     return Err("Invalid hotspot settings.".into());
                 }
                 let c = m.GetCurrentAccessPointConfiguration()?;
-                if c.Ssid()?.to_string() == name && c.Passphrase()?.to_string() == pass {
+                let ssid_h = HSTRING::from(name.as_str());
+                let pass_h = HSTRING::from(pass.as_str());
+                if c.Ssid()? == ssid_h && c.Passphrase()? == pass_h {
                     return Ok(());
                 }
-                c.SetSsid(&HSTRING::from(name.as_str()))?;
-                c.SetPassphrase(&HSTRING::from(pass.as_str()))?;
+                c.SetSsid(&ssid_h)?;
+                c.SetPassphrase(&pass_h)?;
                 m.ConfigureAccessPointAsync(&c)?.join()?;
                 self.cached_ap = None;
             }
-            Command::Policy(mac, ip, rate) => {
+            Command::Policy(mac, ip, rate, limits) => {
                 if let Some(server) = self.direct.as_ref().and_then(|ap| ap.server.as_ref()) {
-                    return server.policy(mac, ip, rate);
+                    return server.policy(mac, ip, rate, limits);
                 }
+                if limits.is_some() {
+                    return Err("Advanced limits require HotSoul router.".into());
+                }
+                let id = super::policies::mac(&mac).ok_or("Invalid MAC.")?;
+                let mut saved = super::policies::Rules::load(false)?;
                 if rate == 0 {
+                    saved.entries.remove(&id);
+                    saved.save(false)?;
+                    self.saved_ics = Some(saved);
                     self.rules.remove(&mac);
                     return Ok(());
                 }
@@ -594,13 +787,107 @@ impl Engine {
                 {
                     return Err("Waiting for a verified IPv4 lease.".into());
                 }
+                if rate > 0
+                    && (saved.entries.get(&id).is_some_and(|r| r.0 < 0)
+                        || self.rules.get(&mac).is_some_and(|r| r.1 < 0))
+                {
+                    return Err("Unblock the device first.".into());
+                }
                 let rule = Rule::install(addr, rate)?;
+                saved.entries.insert(id, (rate, Default::default()));
+                saved.save(false)?;
+                self.saved_ics = Some(saved);
                 self.rules.insert(mac, (addr, rate, rule));
             }
         }
         Ok(())
     }
 }
+/// Bounded, explicit hardware check. The engine owns and drops only the
+/// publisher it creates. No saved preferences or network credentials are logged.
+pub fn router_check(warp: bool) -> Result<()> {
+    use std::io::Write;
+    let mut log = std::fs::File::create(crate::diagnostics::path(if warp {
+        "warp-check.log"
+    } else {
+        "wifi-check.log"
+    }))?;
+    let mut check = || -> Result<()> {
+        init()?;
+        let mut engine = Engine::connect()?;
+        let state = engine.read()?;
+        if state.on || !state.ready || super::direct::direct_adapter().is_some() {
+            return Err("Hotspot already active or busy.".into());
+        }
+        if unsafe { windows_sys::Win32::UI::Shell::IsUserAnAdmin() == 0 } {
+            return Err("Administrator access required.".into());
+        }
+        if !super::port::installed() {
+            return Err("Npcap not detected.".into());
+        }
+        let kind = if warp {
+            super::adapter::SourceKind::Warp
+        } else {
+            super::adapter::SourceKind::Wifi
+        };
+        let source = super::adapter::sources()
+            .into_iter()
+            .find(|s| s.kind == kind)
+            .ok_or("Requested adapter offline.")?;
+        let cfg = crate::config::Config::load();
+        let pool = super::dhcp::Pool::parse(&cfg.first, &cfg.last, &cfg.hours, &cfg.dns)?;
+        writeln!(log, "starting kind={kind:?} source_index={}", source.index)?;
+        engine.apply_pinned(
+            Command::Start(source.name.clone(), Some(pool), 0, false, false),
+            Some(source.id),
+        )?;
+        let mut outcome = Ok(());
+        for tick in 0..=45 {
+            if tick > 0 {
+                std::thread::sleep(Duration::from_secs(1));
+            }
+            let snap = engine.read()?;
+            let server = engine
+                .direct
+                .as_ref()
+                .and_then(|d| d.server.as_ref())
+                .ok_or("Router stopped.")?;
+            let stats = server.stats();
+            if tick % 5 == 0 {
+                writeln!(
+                    log,
+                    "t={tick} active={} pinned={} dhcp={} clients={} offers={} acks={} udp_replies={} tcp_reply_bytes={}",
+                    snap.direct && snap.on,
+                    !server.offline() && snap.source == source.name,
+                    snap.dhcp,
+                    snap.devices.len(),
+                    stats.offers,
+                    stats.acks,
+                    stats.udp_replies,
+                    stats.tcp_reply_bytes
+                )?;
+            }
+            if !snap.direct
+                || !snap.on
+                || server.offline()
+                || snap.source != source.name
+                || snap.dhcp != "HotSoul"
+            {
+                outcome = Err("Hotspot or selected upstream unavailable.".into());
+                break;
+            }
+        }
+        engine.apply(Command::Power(false))?;
+        writeln!(log, "stopped={}", engine.direct.is_none())?;
+        outcome
+    };
+    let result = check();
+    if let Err(e) = &result {
+        writeln!(log, "error={e}")?;
+    }
+    result
+}
+
 pub fn probe(cycle: bool) -> Result<()> {
     init()?;
     let mut engine = Engine::connect()?;
@@ -656,6 +943,7 @@ pub fn bind(
 ) {
     use slint::{ComponentHandle, ModelRc};
     use std::sync::mpsc::{RecvTimeoutError, channel};
+    super::adapter::bind_sources(ui);
     ui.set_admin(unsafe { windows_sys::Win32::UI::Shell::IsUserAnAdmin() != 0 });
     let w = ui.as_weak();
     ui.on_elevate(move |start| {
@@ -663,9 +951,21 @@ pub fn bind(
         use std::ptr::{null, null_mut};
         if let Ok(path) = std::env::current_exe() {
             let file: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
-            let u = w.unwrap();
+            let Some(u) = w.upgrade() else {
+                return;
+            };
             u.invoke_save_prefs();
             let mut args = format!(" --direct-band={}", u.get_target_band());
+            for flag in std::env::args().filter(|a| {
+                matches!(a.as_str(), "--vpn-only" | "--recover" | "--history")
+                    || ["--idle-minutes=", "--hours-utc="].iter().any(|p| {
+                        a.strip_prefix(p)
+                            .is_some_and(|v| v.bytes().all(|c| c.is_ascii_digit() || c == b'-'))
+                    })
+            }) {
+                args.push(' ');
+                args.push_str(&flag);
+            }
             if start {
                 args.push_str(" --start-after-elevation");
             }
@@ -686,12 +986,18 @@ pub fn bind(
                 args.push_str(&format!(" --source-id={:?}", source.id));
             }
             if u.get_custom() {
-                let Ok(pool) = super::dhcp::Pool::parse(
-                    &u.get_first(),
-                    &u.get_last(),
-                    &u.get_hours(),
-                    &u.get_dns(),
-                ) else {
+                let win_dhcp = u.get_windows_dhcp();
+                let parsed = if win_dhcp {
+                    super::dhcp::Pool::parse("100", "180", "12", &u.get_dns())
+                } else {
+                    super::dhcp::Pool::parse(
+                        &u.get_first(),
+                        &u.get_last(),
+                        &u.get_hours(),
+                        &u.get_dns(),
+                    )
+                };
+                let Ok(pool) = parsed else {
                     u.set_note("Check pool and DNS values.".into());
                     return;
                 };
@@ -699,6 +1005,9 @@ pub fn bind(
                     " --pool={},{},{},{}",
                     pool.start, pool.end, pool.hours, pool.dns
                 ));
+                if win_dhcp {
+                    args.push_str(" --windows-dhcp");
+                }
             }
             let params: Vec<u16> = args.trim().encode_utf16().chain(Some(0)).collect();
             let result = unsafe {
@@ -713,9 +1022,8 @@ pub fn bind(
             };
             if result as usize > 32 {
                 let _ = slint::quit_event_loop();
-            } else {
-                w.unwrap()
-                    .set_note("Administrator launch cancelled.".into());
+            } else if let Some(u) = w.upgrade() {
+                u.set_note("Administrator launch cancelled.".into());
             }
         }
     });
@@ -726,6 +1034,9 @@ pub fn bind(
         }
         if arg == "--mobile" {
             ui.set_mobile(true);
+        }
+        if arg == "--windows-dhcp" {
+            ui.set_windows_dhcp(true);
         }
         if let Some(n) = arg
             .strip_prefix("--direct-band=")
@@ -743,7 +1054,7 @@ pub fn bind(
                 ui.set_choice(name.into());
             } else {
                 source_missing = true;
-                ui.set_choice("Automatic".into());
+                // Preserve the saved explicit adapter if it disappears during elevation.
                 ui.set_note("Previously selected adapter disconnected.".into());
             }
         }
@@ -766,7 +1077,9 @@ pub fn bind(
         let weak = ui.as_weak();
         let tx = send.clone();
         move |cmd| {
-            let ui = weak.unwrap();
+            let Some(ui) = weak.upgrade() else {
+                return;
+            };
             if ui.get_busy() {
                 return;
             }
@@ -775,16 +1088,19 @@ pub fn bind(
                 return;
             }
             let (pending_action, note) = match &cmd {
+                Command::Approval(_) => (0, "Saving router approval settings..."),
+                Command::Repair => (1, "Restarting Wi-Fi Direct..."),
+                Command::Refresh => (0, "Checking Windows hotspot…"),
                 Command::Power(false) | Command::StopHoldingBand(_) => (2, "Stopping hotspot…"),
-                Command::Start(_, _, _, true) => (1, "Starting Mobile Hotspot…"),
-                Command::Start(_, _, 3, _) => (1, "Checking compatible channels…"),
-                Command::Start(_, _, 0, _) => (1, "Starting Wi-Fi Direct…"),
+                Command::Start(_, _, _, true, _) => (1, "Starting Mobile Hotspot…"),
+                Command::Start(_, _, 3, _, _) => (1, "Checking compatible channels…"),
+                Command::Start(_, _, 0, _, _) => (1, "Starting Wi-Fi Direct…"),
                 Command::Start(..) => (1, "Preparing the Wi-Fi adapter…"),
                 Command::Save(..) => (0, "Saving hotspot settings…"),
                 _ => (0, "Applying device policy…"),
             };
+            CANCEL_START.store(false, Ordering::Release);
             if tx.send(cmd).is_ok() {
-                CANCEL_START.store(false, Ordering::Release);
                 ui.set_pending_action(pending_action);
                 ui.set_busy(true);
                 ui.set_note(note.into());
@@ -793,10 +1109,18 @@ pub fn bind(
             }
         }
     };
+    let approval = handler();
+    ui.on_change_approval(move |enabled| approval(Command::Approval(enabled)));
+    let repair = handler();
+    ui.on_repair(move || repair(Command::Repair));
+    let retry = handler();
+    ui.on_retry(move || retry(Command::Refresh));
     let power = handler();
     let window = ui.as_weak();
     ui.on_power(move |on| {
-        let u = window.unwrap();
+        let Some(u) = window.upgrade() else {
+            return;
+        };
         if !on {
             let band = u.get_target_band();
             if u.get_direct() && u.get_keep_band() && matches!(band, 1 | 2) {
@@ -806,13 +1130,19 @@ pub fn bind(
             }
             return;
         }
+        let win_dhcp = u.get_windows_dhcp();
         let pool = if u.get_custom() {
-            match super::dhcp::Pool::parse(
-                &u.get_first(),
-                &u.get_last(),
-                &u.get_hours(),
-                &u.get_dns(),
-            ) {
+            let parsed = if win_dhcp {
+                super::dhcp::Pool::parse("100", "180", "12", &u.get_dns())
+            } else {
+                super::dhcp::Pool::parse(
+                    &u.get_first(),
+                    &u.get_last(),
+                    &u.get_hours(),
+                    &u.get_dns(),
+                )
+            };
+            match parsed {
                 Ok(v) => Some(v),
                 Err(e) => {
                     u.set_pending_action(0);
@@ -828,6 +1158,7 @@ pub fn bind(
             pool,
             u.get_target_band(),
             u.get_mobile(),
+            win_dhcp,
         ))
     });
     let save = handler();
@@ -840,27 +1171,47 @@ pub fn bind(
             keep,
         ))
     });
+    let advanced = handler();
+    ui.on_set_limits(move |mac, ip, up, down, quota, from, to| {
+        advanced(Command::Policy(
+            mac.to_string(),
+            ip.to_string(),
+            0,
+            Some(hotsoul_core::gateway::Limits {
+                up: up as u32,
+                down: down as u32,
+                quota_mb: quota as u32,
+                from_utc: from as u8,
+                until_utc: to as u8,
+            }),
+        ))
+    });
     let policy = handler();
     ui.on_policy(move |mac, ip, rate| {
-        policy(Command::Policy(mac.to_string(), ip.to_string(), rate))
+        policy(Command::Policy(mac.to_string(), ip.to_string(), rate, None))
     });
     let weak = ui.as_weak();
     let startup = std::env::args()
         .any(|a| {
             a == "--share-test"
-                || (a == "--start-after-elevation" && ui.get_admin() && !source_missing)
+                || (matches!(a.as_str(), "--start-after-elevation" | "--start")
+                    && ui.get_admin()
+                    && !source_missing)
         })
         .then(|| {
+            let win_dhcp = ui.get_windows_dhcp();
             let pool = if ui.get_custom() {
-                Some(
+                Some(if win_dhcp {
+                    super::dhcp::Pool::parse("100", "180", "12", &ui.get_dns()).ok()?
+                } else {
                     super::dhcp::Pool::parse(
                         &ui.get_first(),
                         &ui.get_last(),
                         &ui.get_hours(),
                         &ui.get_dns(),
                     )
-                    .ok()?,
-                )
+                    .ok()?
+                })
             } else {
                 None
             };
@@ -869,6 +1220,7 @@ pub fn bind(
                 pool,
                 ui.get_target_band(),
                 ui.get_mobile(),
+                win_dhcp,
             ))
         })
         .flatten();
@@ -892,9 +1244,21 @@ pub fn bind(
         if unsafe { windows_sys::Win32::UI::Shell::IsUserAnAdmin() != 0 } {
             super::radio::recover_orphaned();
         }
+        match super::policies::Rules::load(true) {
+            Ok(rules) => {
+                let _ =
+                    weak.upgrade_in_event_loop(move |ui| ui.set_require_approval(rules.approval));
+            }
+            Err(_) => {
+                let _ = weak.upgrade_in_event_loop(|ui| ui.set_approval_available(false));
+            }
+        }
+        let mut automation = super::automation::Automation::load();
         let mut engine = None;
+        let recover = std::env::args().any(|a| a == "--recover");
+        let mut previous_start: Option<(Command, Option<GUID>)> = None;
+        let mut retry_at: Option<std::time::Instant> = None;
         let mut command = startup;
-        let mut sources = vec![];
         let mut last_failure_logged = false;
         let mut idle_ticks: u64 = 0;
         let mut env_pending = false;
@@ -902,6 +1266,7 @@ pub fn bind(
         let mut restricted_cached = false;
         #[derive(Default, PartialEq)]
         struct LastUiState {
+            health: &'static str,
             lan: (String, String, String),
             dhcp: &'static str,
             held: bool,
@@ -927,9 +1292,18 @@ pub fn bind(
             let action = command.is_some();
             let first_tick = last_ui.is_none();
             let defer_env = first_tick && !action;
-            let check_env = env_pending || action || (!defer_env && idle_ticks % 3 == 0);
+            let check_env = env_pending || action || (!defer_env && idle_ticks.is_multiple_of(3));
             env_pending = false;
-            let starting = matches!(command, Some(Command::Start(..)));
+            let starting = matches!(command, Some(Command::Start(..) | Command::Repair));
+            if action {
+                retry_at = None;
+            }
+            if matches!(
+                command,
+                Some(Command::Power(false) | Command::StopHoldingBand(_) | Command::Start(..))
+            ) {
+                previous_start = None;
+            }
             STOPPING.set(matches!(
                 command,
                 Some(Command::Power(false) | Command::StopHoldingBand(_))
@@ -941,22 +1315,10 @@ pub fn bind(
                     "Action requested"
                 });
             }
-            // Start and Stop have no UI-side prerequisite discovery here: run
-            // them first so Windows profile/adapter enumeration cannot delay them.
-            let mut update = None;
-            if !defer_env
-                && !STOPPING.get()
-                && !starting
-                && (engine.is_none()
-                    || check_env
-                    || engine.as_ref().is_some_and(|e: &Engine| e.held.is_some()))
-            {
-                let adapters = super::adapter::sources();
-                if adapters != sources || sources.is_empty() {
-                    sources = adapters;
-                    update = Some(sources.clone());
-                }
-            }
+            let approval_change = match command.as_ref() {
+                Some(Command::Approval(enabled)) => Some(*enabled),
+                _ => None,
+            };
             let saved_band = match command.as_ref() {
                 Some(Command::Save(_, _, n, mobile, keep)) => Some((*n, *mobile, *keep)),
                 _ => None,
@@ -971,7 +1333,55 @@ pub fn bind(
                 }
                 let e = engine.as_mut().unwrap();
                 let was_direct = e.direct.is_some();
-                let error = pending.and_then(|c| e.apply(c).err().map(|x| x.to_string()));
+                let mut error = pending.and_then(|c| {
+                    let execute = || -> Result<()> {
+                        let mut pin = None;
+                        let c = if matches!(c, Command::Repair) {
+                            let (start, id) = previous_start
+                                .as_ref()
+                                .ok_or("No previous Direct session.")?;
+                            if let (Some(id), Command::Start(choice, ..)) = (id, start)
+                                && !super::adapter::sources()
+                                    .iter()
+                                    .any(|s| s.id == *id && s.name == *choice)
+                            {
+                                return Err("Original adapter unavailable.".into());
+                            }
+                            pin = *id;
+                            if e.direct.is_some() {
+                                e.apply(Command::Power(false))?;
+                            }
+                            start.clone()
+                        } else {
+                            c
+                        };
+                        if let Command::Start(choice, _, _, false, _) = &c {
+                            let id = if choice == "Automatic" || choice.is_empty() {
+                                None
+                            } else {
+                                Some(
+                                    super::adapter::sources()
+                                        .into_iter()
+                                        .find(|s| s.name == *choice)
+                                        .ok_or("Selected adapter disconnected.")?
+                                        .id,
+                                )
+                            };
+                            e.apply_pinned(c.clone(), pin.or(id))?;
+                            previous_start = Some((c, id));
+                        } else {
+                            e.apply(c)?;
+                        }
+                        Ok(())
+                    };
+                    execute().err().map(|x| x.to_string())
+                });
+                // Cancellation can arrive during the final blocking WinRT or ICS call.
+                if starting && error.is_none() && cancelled() {
+                    e.apply(Command::Power(false))?;
+                    previous_start = None;
+                    error = Some("Startup cancelled.".to_string());
+                }
                 let snap = if STOPPING.get() && was_direct && e.direct.is_none() && error.is_none()
                 {
                     e.read_after_direct_stop()?
@@ -995,18 +1405,18 @@ pub fn bind(
                 state.is_none() && engine.as_ref().is_some_and(|e| e.mobile_source.is_some());
             let active = mobile_pending || state.as_ref().is_some_and(|s| s.on);
             if action {
-                timing(if let Some(error) = problem.as_ref() {
+                if let Some(error) = problem.as_ref() {
                     timing(error);
-                    "Action failed"
+                    timing("Action failed");
                 } else if active {
-                    "Sharing active"
+                    timing("Sharing active");
                 } else {
-                    "Idle"
-                });
+                    timing("Idle");
+                }
             }
             let was_stopping = STOPPING.get();
             STOPPING.set(false);
-            if !defer_env && !was_stopping && (!npcap_cached || action) {
+            if !defer_env && !was_stopping && (!npcap_cached || check_env) {
                 npcap_cached = super::port::installed();
             }
             let npcap = npcap_cached;
@@ -1019,8 +1429,22 @@ pub fn bind(
                 .as_ref()
                 .map(|s| s.devices.clone())
                 .unwrap_or_default();
+            if recover
+                && !action
+                && !active
+                && previous_start.is_some()
+                && last_ui.as_ref().is_some_and(|s| s.sharing && s.direct)
+            {
+                retry_at = Some(std::time::Instant::now() + Duration::from_secs(4));
+            }
+            let scheduled = if state.is_some() && problem.is_none() && !source_missing {
+                automation.tick(active, starting, &devices)
+            } else {
+                None
+            };
             let next_ui = if mobile_pending {
                 LastUiState {
+                    health: "Unknown",
                     lan: Default::default(),
                     dhcp: "",
                     held,
@@ -1048,6 +1472,15 @@ pub fn bind(
                 }
             } else if let Some(s) = &state {
                 LastUiState {
+                    health: if !s.on {
+                        "Idle"
+                    } else if s.details == "Waiting for internet source" {
+                        let vpn =
+                            super::adapter::SourceKind::detect(&s.source, "", 6, false).is_vpn();
+                        health_label(0, vpn)
+                    } else {
+                        connectivity(&s.source)
+                    },
                     lan: s.lan.clone(),
                     dhcp: s.dhcp,
                     held,
@@ -1066,21 +1499,16 @@ pub fn bind(
                 }
             } else {
                 LastUiState {
+                    health: "Unknown",
                     lan: Default::default(),
                     dhcp: "",
                     held,
                     restricted,
                     npcap,
-                    direct: last_ui.as_ref().is_some_and(|u| u.direct),
-                    radio: last_ui
-                        .as_ref()
-                        .map(|u| u.radio.clone())
-                        .unwrap_or_default(),
-                    live_source: last_ui
-                        .as_ref()
-                        .map(|u| u.live_source.clone())
-                        .unwrap_or_default(),
-                    info: last_ui.as_ref().map(|u| u.info.clone()).unwrap_or_default(),
+                    direct: false,
+                    radio: String::new(),
+                    live_source: String::new(),
+                    info: String::new(),
                     sharing: false,
                     ssid: "Unavailable".into(),
                     password: String::new(),
@@ -1090,8 +1518,7 @@ pub fn bind(
                 }
             };
             let ui_differs = last_ui.as_ref() != Some(&next_ui);
-            let should_push =
-                first_tick || action || problem.is_some() || update.is_some() || ui_differs;
+            let should_push = first_tick || action || problem.is_some() || ui_differs;
             if (action || problem.is_some() && !last_failure_logged)
                 && let Some(f) = session_log.as_mut()
             {
@@ -1100,66 +1527,65 @@ pub fn bind(
                 if let Some(snapshot) = &state {
                     let _ = writeln!(f, "source={} {}", snapshot.source, snapshot.details);
                 }
-                for a in &sources {
+                for a in super::adapter::sources() {
                     let _ = writeln!(f, "adapter {} {}", a.index, a.name);
                 }
             }
             last_failure_logged = problem.is_some();
             if should_push {
-                let prev_held = last_ui.as_ref().map(|u| u.held);
-                let prev_restricted = last_ui.as_ref().map(|u| u.restricted);
-                let prev_npcap = last_ui.as_ref().map(|u| u.npcap);
-                let prev_direct = last_ui.as_ref().map(|u| u.direct);
-                let prev_radio = last_ui.as_ref().map(|u| u.radio.clone());
-                let prev_live_source = last_ui.as_ref().map(|u| u.live_source.clone());
-                let prev_info = last_ui.as_ref().map(|u| u.info.clone());
-                let prev_sharing = last_ui.as_ref().map(|u| u.sharing);
-                let prev_ssid = last_ui.as_ref().map(|u| u.ssid.clone());
-                let prev_password = last_ui.as_ref().map(|u| u.password.clone());
-                let prev_band = last_ui.as_ref().map(|u| u.band);
-                let prev_ready = last_ui.as_ref().map(|u| u.ready);
-                let clients_changed = last_ui
-                    .as_ref()
-                    .is_none_or(|u| u.clients != next_ui.clients);
-                let push_held = prev_held != Some(next_ui.held);
-                let push_restricted = prev_restricted != Some(next_ui.restricted);
-                let push_npcap = prev_npcap != Some(next_ui.npcap);
-                let push_direct = prev_direct != Some(next_ui.direct);
-                let push_radio = prev_radio.as_deref() != Some(next_ui.radio.as_str());
-                let push_live_source =
-                    prev_live_source.as_deref() != Some(next_ui.live_source.as_str());
-                let push_info = prev_info.as_deref() != Some(next_ui.info.as_str());
-                let push_sharing = prev_sharing != Some(next_ui.sharing);
-                let push_ssid = prev_ssid.as_deref() != Some(next_ui.ssid.as_str());
-                let push_password = prev_password.as_deref() != Some(next_ui.password.as_str());
-                let push_band = prev_band != Some(next_ui.band);
-                let push_ready = prev_ready != Some(next_ui.ready);
+                let prev = last_ui.as_ref();
+                let push_held = prev.is_none_or(|u| u.held != next_ui.held);
+                let push_restricted = prev.is_none_or(|u| u.restricted != next_ui.restricted);
+                let push_npcap = prev.is_none_or(|u| u.npcap != next_ui.npcap);
+                let push_direct = prev.is_none_or(|u| u.direct != next_ui.direct);
+                let push_sharing = prev.is_none_or(|u| u.sharing != next_ui.sharing);
+                let push_band = prev.is_none_or(|u| u.band != next_ui.band);
+                let push_ready = prev.is_none_or(|u| u.ready != next_ui.ready);
 
+                let health = next_ui.health;
                 let held_v = next_ui.held;
                 let restricted_v = next_ui.restricted;
                 let npcap_v = next_ui.npcap;
                 let direct_v = next_ui.direct;
-                let radio_v = next_ui.radio.clone();
-                let live_source_v = next_ui.live_source.clone();
-                let info_v = next_ui.info.clone();
                 let sharing_v = next_ui.sharing;
-                let ssid_v = next_ui.ssid.clone();
-                let password_v = next_ui.password.clone();
                 let band_v = next_ui.band;
                 let ready_v = next_ui.ready;
-                let clients_v = if clients_changed {
-                    Some(next_ui.clients.clone())
-                } else {
-                    None
-                };
-                let ok = problem.is_none();
-                let set_note_status = action || prev_sharing != Some(sharing_v) || first_tick;
 
-                let lan = next_ui.lan.clone();
-                let dhcp = next_ui.dhcp;
+                let lan_v = prev
+                    .is_none_or(|u| u.lan != next_ui.lan)
+                    .then(|| next_ui.lan.clone());
+                let dhcp_v = prev
+                    .is_none_or(|u| u.dhcp != next_ui.dhcp)
+                    .then_some(next_ui.dhcp);
+                let radio_v = prev
+                    .is_none_or(|u| u.radio != next_ui.radio)
+                    .then(|| next_ui.radio.clone());
+                let live_source_v = prev
+                    .is_none_or(|u| u.live_source != next_ui.live_source)
+                    .then(|| next_ui.live_source.clone());
+                let info_v = prev
+                    .is_none_or(|u| u.info != next_ui.info)
+                    .then(|| next_ui.info.clone());
+                let ssid_v = prev
+                    .is_none_or(|u| u.ssid != next_ui.ssid)
+                    .then(|| next_ui.ssid.clone());
+                let password_v = prev
+                    .is_none_or(|u| u.password != next_ui.password)
+                    .then(|| next_ui.password.clone());
+                let clients_v = prev
+                    .is_none_or(|u| u.clients != next_ui.clients)
+                    .then(|| next_ui.clients.clone());
+                let ok = problem.is_none();
+                let has_state = state.is_some();
+                let set_note_status = action || push_sharing || push_ready || first_tick;
+
                 last_ui = Some(next_ui);
                 if weak
                     .upgrade_in_event_loop(move |ui| {
+                        ui.set_health(health.into());
+                        if ok && let Some(enabled) = approval_change {
+                            ui.set_require_approval(enabled);
+                        }
                         if push_held {
                             ui.set_held(held_v);
                         }
@@ -1169,23 +1595,13 @@ pub fn bind(
                         if push_npcap {
                             ui.set_npcap(npcap_v);
                         }
-                        ui.set_lan_address(lan.0.into());
-                        ui.set_lan_network(lan.1.into());
-                        ui.set_lan_mask(lan.2.into());
-                        ui.set_dhcp_provider(dhcp.into());
-                        if let Some(names) = update {
-                            let mut list = vec![slint::SharedString::from("Automatic")];
-                            let mut profiles = vec![];
-                            for a in names {
-                                list.push(a.name.clone().into());
-                                profiles.push(crate::UplinkInfo {
-                                    name: a.name.into(),
-                                    address: a.ipv4.to_string().into(),
-                                    gateway: a.default_gateway.into(),
-                                });
-                            }
-                            ui.set_uplinks(ModelRc::from(profiles.as_slice()));
-                            ui.set_sources(ModelRc::from(list.as_slice()));
+                        if let Some(lan) = lan_v {
+                            ui.set_lan_address(lan.0.into());
+                            ui.set_lan_network(lan.1.into());
+                            ui.set_lan_mask(lan.2.into());
+                        }
+                        if let Some(dhcp) = dhcp_v {
+                            ui.set_dhcp_provider(dhcp.into());
                         }
                         if action {
                             ui.set_restoring(false);
@@ -1195,6 +1611,7 @@ pub fn bind(
                             ui.set_note(error.into());
                             if !active && !ui.window().is_visible() {
                                 let _ = ui.show();
+                                ui.set_window_active(true);
                             }
                         } else if set_note_status {
                             let msg = if saved_band.is_some() && ok {
@@ -1215,10 +1632,17 @@ pub fn bind(
                                     rate: d.rate,
                                     name: d.name.as_str().into(),
                                     speed: d.speed.as_str().into(),
+                                    usage: d.usage.as_str().into(),
+                                    up: d.limits.up as i32,
+                                    down: d.limits.down as i32,
+                                    quota: d.limits.quota_mb as i32,
+                                    from_hour: d.limits.from_utc as i32,
+                                    until_hour: d.limits.until_utc as i32,
                                 })
                                 .collect();
                             if !list.iter().any(|d| d.mac == ui.get_selected()) {
                                 ui.set_selected("".into());
+                                ui.set_limits_for("".into());
                             }
                             ui.set_clients(ModelRc::from(list.as_slice()));
                         }
@@ -1240,44 +1664,43 @@ pub fn bind(
                         if push_sharing {
                             ui.set_sharing(sharing_v);
                         }
-                        if push_ssid {
-                            ui.set_ssid(ssid_v.into());
-                            if state.is_some() {
+                        if let Some(ssid) = ssid_v {
+                            ui.set_ssid(ssid.into());
+                            if has_state {
                                 ui.invoke_save_prefs();
                             }
                         }
-                        if push_password {
-                            ui.set_password(password_v.into());
+                        if let Some(password) = password_v {
+                            ui.set_password(password.into());
                         }
-                        if state.is_some() {
-                            if push_direct {
-                                ui.set_direct(direct_v);
+                        if push_direct {
+                            ui.set_direct(direct_v);
+                        }
+                        if let Some(radio) = radio_v {
+                            ui.set_radio(radio.into());
+                        }
+                        if let Some(live_source) = live_source_v {
+                            ui.set_live_source(live_source.into());
+                        }
+                        if let Some(info) = info_v {
+                            ui.set_info(info.into());
+                        }
+                        if push_band {
+                            ui.set_band(band_v);
+                        }
+                        if has_state
+                            && let Some((n, mobile, keep)) = saved_band
+                            && ok
+                        {
+                            ui.set_target_band(n);
+                            ui.set_mobile(mobile);
+                            ui.set_keep_band(keep);
+                            if mobile {
+                                ui.set_custom(false);
                             }
-                            if push_radio {
-                                ui.set_radio(radio_v.into());
-                            }
-                            if push_live_source {
-                                ui.set_live_source(live_source_v.into());
-                            }
-                            if push_info {
-                                ui.set_info(info_v.into());
-                            }
-                            if push_band {
-                                ui.set_band(band_v);
-                            }
-                            if let Some((n, mobile, keep)) = saved_band
-                                && ok
-                            {
-                                ui.set_target_band(n);
-                                ui.set_mobile(mobile);
-                                ui.set_keep_band(keep);
-                                if mobile {
-                                    ui.set_custom(false);
-                                }
-                                ui.invoke_save_prefs();
-                                if ui.get_page() == 2 {
-                                    ui.invoke_open(0);
-                                }
+                            ui.invoke_save_prefs();
+                            if ui.get_page() == 2 {
+                                ui.invoke_open(0);
                             }
                         }
                     })
@@ -1285,6 +1708,29 @@ pub fn bind(
                 {
                     break;
                 }
+            }
+            // Apply scheduling after the first snapshot has populated ready, sharing and credentials.
+            if let Some(Command::Power(next)) = scheduled {
+                let _ = weak.upgrade_in_event_loop(move |ui| {
+                    if !ui.get_busy()
+                        && ui.get_sharing() != next
+                        && ui.get_admin()
+                        && (!next || ui.get_ready())
+                    {
+                        ui.invoke_power(next);
+                    }
+                });
+            }
+            if active || scheduled.is_some() || !automation.permits_recovery() {
+                retry_at = None;
+            }
+            if retry_at.is_some_and(|t| t <= std::time::Instant::now()) && !active {
+                retry_at = None;
+                let _ = weak.upgrade_in_event_loop(|ui| {
+                    if !ui.get_busy() && !ui.get_sharing() && ui.get_admin() {
+                        ui.invoke_repair();
+                    }
+                });
             }
             if !action {
                 idle_ticks = idle_ticks.wrapping_add(1);
@@ -1301,7 +1747,13 @@ pub fn bind(
                     Err(_) => break,
                 };
             } else {
-                command = match rx.recv_timeout(Duration::from_secs(if active { 2 } else { 15 })) {
+                command = match rx.recv_timeout(Duration::from_secs(if active {
+                    2
+                } else if state.is_none() || retry_at.is_some() {
+                    4
+                } else {
+                    15
+                })) {
                     Ok(Command::Quit) => {
                         timing("Exit requested");
                         break;
@@ -1314,18 +1766,17 @@ pub fn bind(
         }
         if let Some(e) = engine.as_mut()
             && e.mobile_source.is_some()
+            && let Err(error) = e.apply(Command::Power(false))
         {
-            if let Err(error) = e.apply(Command::Power(false)) {
-                timing(&format!("Stop failed: {error}"));
-                unsafe {
-                    use windows_sys::{Win32::UI::WindowsAndMessaging::*, w};
-                    MessageBoxW(
-                        std::ptr::null_mut(),
-                        w!("Could not confirm Mobile Hotspot stopped. Check Windows Settings."),
-                        w!("HotSoul"),
-                        MB_OK | MB_ICONWARNING,
-                    );
-                }
+            timing(&format!("Stop failed: {error}"));
+            unsafe {
+                use windows_sys::{Win32::UI::WindowsAndMessaging::*, w};
+                MessageBoxW(
+                    std::ptr::null_mut(),
+                    w!("Could not confirm Mobile Hotspot stopped. Check Windows Settings."),
+                    w!("HotSoul"),
+                    MB_OK | MB_ICONWARNING,
+                );
             }
         }
         drop(engine);

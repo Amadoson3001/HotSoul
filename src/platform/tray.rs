@@ -51,9 +51,9 @@ fn make_tray_icon(active: bool) -> (HICON, bool) {
         }
         let px = std::slice::from_raw_parts_mut(bits.cast::<u8>(), (s * s * 4) as usize);
         let (cr, cg, cb): (u8, u8, u8) = if active {
-            (52, 199, 138) // #34C78A emerald
+            (67, 201, 149) // connected
         } else {
-            (91, 155, 213) // #5B9BD5 steel blue
+            (101, 173, 255) // idle
         };
         let cx = 7.5_f32;
         let cy = 12.2_f32;
@@ -65,9 +65,12 @@ fn make_tray_icon(active: bool) -> (HICON, bool) {
                 let dy = cy - fy;
                 let r = dx.hypot(dy);
                 let mut a = 0.0_f32;
-                // Center dot
+                // Taper the signal point into a flame at small icon sizes.
                 if r <= 1.7 {
-                    a = (1.7 - r).min(1.0).max(0.75);
+                    a = (2.1 - r).clamp(0., 1.);
+                }
+                if (0.0..3.2).contains(&dy) {
+                    a = a.max((2.0 - dy * 0.54 - (dx - dy * 0.19).abs()).clamp(0., 1.));
                 }
                 // Inner and outer Wi-Fi arcs facing upward
                 if dy > 0.3 && dx.abs() <= dy * 1.18 {
@@ -106,8 +109,16 @@ fn make_tray_icon(active: bool) -> (HICON, bool) {
                 px[off + 3] = (255.0 * alpha) as u8;
             }
         }
-        let mask_bytes = vec![0u8; ((s * s + 7) / 8) as usize];
-        let mask = CreateBitmap(s, s, 1, 1, mask_bytes.as_ptr().cast());
+        // Monochrome mask scanlines must be 16-bit (word) aligned.
+        let mask_stride = (s as usize).div_ceil(16) * 2;
+        let mask_bytes = [0u8; 6 * 48];
+        let mask = CreateBitmap(
+            s,
+            s,
+            1,
+            1,
+            mask_bytes[..mask_stride * s as usize].as_ptr().cast(),
+        );
         let info = ICONINFO {
             fIcon: 1,
             xHotspot: 0,
@@ -147,15 +158,19 @@ fn icon_data(hwnd: HWND, active: bool) -> NOTIFYICONDATAW {
     } else {
         "HotSoul — Ready"
     };
-    for (slot, c) in d.szTip.iter_mut().zip(tip.encode_utf16()) {
+    // NOTIFYICONDATAW is packed on 32-bit Windows.
+    let mut tooltip = [0u16; 128];
+    for (slot, c) in tooltip.iter_mut().zip(tip.encode_utf16()) {
         *slot = c;
     }
+    d.szTip = tooltip;
     d
 }
 
 fn restore() {
     APP.with(|app| {
         if let Some(ui) = app.borrow().as_ref().and_then(|w| w.upgrade()) {
+            ui.set_window_active(true);
             let _ = ui.show();
             ui.window().set_minimized(false);
         }
@@ -239,8 +254,15 @@ unsafe extern "system" fn callback(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -
                                 APP.with(|app| {
                                     if let Some(ui) =
                                         app.borrow().as_ref().and_then(|w| w.upgrade())
+                                        && !crate::copy_to_clipboard(
+                                            hwnd,
+                                            ui.get_password().as_str(),
+                                        )
                                     {
-                                        crate::copy_to_clipboard(ui.get_password().as_str());
+                                        restore();
+                                        ui.set_note(
+                                            "Clipboard unavailable. Try copying again.".into(),
+                                        );
                                     }
                                 });
                             }
@@ -275,7 +297,7 @@ impl Tray {
                 hInstance: instance,
                 ..Default::default()
             };
-            if RegisterClassW(&cls) == 0 {
+            if RegisterClassW(&cls) == 0 && GetLastError() != ERROR_CLASS_ALREADY_EXISTS {
                 return None;
             }
             let hwnd = CreateWindowExW(
@@ -293,6 +315,7 @@ impl Tray {
                 null_mut(),
             );
             if hwnd.is_null() {
+                UnregisterClassW(cls.lpszClassName, instance);
                 return None;
             }
             let icons = TrayIcons {
@@ -310,6 +333,7 @@ impl Tray {
                 }
                 ICONS.set((null_mut(), null_mut()));
                 DestroyWindow(hwnd);
+                UnregisterClassW(cls.lpszClassName, instance);
                 return None;
             }
             APP.with(|cell| cell.replace(Some(ui.as_weak())));
@@ -317,6 +341,26 @@ impl Tray {
         }
     }
 
+    pub fn joined(&self, name: &str) {
+        let mut data = icon_data(self.hwnd, true);
+        data.uFlags = NIF_INFO;
+        let mut msg = [0u16; 256];
+        for (slot, ch) in msg[..255]
+            .iter_mut()
+            .zip(format!("Device connected: {name}").encode_utf16())
+        {
+            *slot = ch;
+        }
+        data.szInfo = msg;
+        let mut title = [0u16; 64];
+        for (slot, ch) in title.iter_mut().zip("HotSoul".encode_utf16()) {
+            *slot = ch;
+        }
+        data.szInfoTitle = title;
+        unsafe {
+            Shell_NotifyIconW(NIM_MODIFY, &data);
+        }
+    }
     pub fn set_active(&self, active: bool) {
         if ACTIVE.get() == active {
             return;
@@ -362,10 +406,10 @@ impl Tray {
                 if ticks == 9 {
                     self.test_restore();
                 }
-                if ticks == 60 {
-                    if let Some(t) = stop.upgrade() {
-                        t.stop();
-                    }
+                if ticks == 60
+                    && let Some(t) = stop.upgrade()
+                {
+                    t.stop();
                 }
             },
         );
@@ -382,8 +426,13 @@ impl Tray {
 impl Drop for Tray {
     fn drop(&mut self) {
         unsafe {
-            Shell_NotifyIconW(NIM_DELETE, &icon_data(self.hwnd, ACTIVE.get()));
+            let mut del = NOTIFYICONDATAW::default();
+            del.cbSize = size_of_val(&del) as u32;
+            del.hWnd = self.hwnd;
+            del.uID = 1;
+            Shell_NotifyIconW(NIM_DELETE, &del);
             DestroyWindow(self.hwnd);
+            UnregisterClassW(w!("HotSoul.Notification"), GetModuleHandleW(null_mut()));
             if self.icons.idle.1 && !self.icons.idle.0.is_null() {
                 DestroyIcon(self.icons.idle.0);
             }

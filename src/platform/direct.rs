@@ -1,6 +1,9 @@
 //! Wi-Fi Direct legacy access point plus native ICS, for Windows Mobile Hotspot failures.
 use super::network::{Device, Result};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{
+    Arc, Condvar, Mutex,
+    atomic::{AtomicBool, Ordering},
+};
 use std::{net::Ipv4Addr, thread::sleep, time::Duration};
 use windows::{
     Devices::WiFiDirect::{
@@ -105,6 +108,10 @@ fn live_direct_capture() -> Result<()> {
 }
 
 fn wfd_log(line: &str) {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if !*ENABLED.get_or_init(|| std::env::args().any(|a| a == "--wfd-log")) {
+        return;
+    }
     use std::io::Write;
     static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
     let elapsed = START.get_or_init(std::time::Instant::now).elapsed();
@@ -117,38 +124,77 @@ fn wfd_log(line: &str) {
     }
 }
 
+pub(super) fn format_mac(mac: [u8; 6]) -> String {
+    format!(
+        "{:02X}:{:02X}:{:02X}:{:02X}:{:02X}:{:02X}",
+        mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]
+    )
+}
+
+fn wait_for_direct_clear(timeout: Duration, poll: Duration) -> Result<()> {
+    let deadline = std::time::Instant::now() + timeout;
+    while std::time::Instant::now() < deadline {
+        if super::network::cancelled() {
+            return Err("Startup cancelled.".into());
+        }
+        if direct_adapter().is_none() {
+            break;
+        }
+        sleep(poll);
+    }
+    Ok(())
+}
+
+type ClientEntry = (u64, Option<HSTRING>, Client, Option<i64>);
+
+// Drop without Close() during an active session to avoid actively
+// deauthenticating a reconnecting peer in WlanSvc.
+fn release_client((_, _, client, tok): ClientEntry) {
+    if let Some(t) = tok {
+        let _ = client.RemoveConnectionStatusChanged(t);
+    }
+    drop(client);
+}
+
 struct SendOp<T>(T);
 unsafe impl<T> Send for SendOp<T> {}
 
 struct SessionState {
     next_id: u64,
     pending: Vec<(u64, Box<dyn std::any::Any + Send>, ConnectionRequest)>,
-    clients: Vec<(Client, Option<i64>)>,
+    clients: Vec<ClientEntry>,
 }
 
 // Advertising alone lets legacy clients associate, but Windows can expire an
 // unclaimed connection after two minutes. Keep each accepted device and its
 // in-flight async operation alive until Windows reports disconnect or stop.
+// When HotSoul serves custom DHCP alongside a WFP-muted SharedAccess listener,
+// disarm the listener if FromIdAsync ever times out so WlanSvc cannot enter a
+// 30-second deauthentication loop.
 struct ClientSessions {
-    listener: Listener,
-    token: i64,
+    listener: Mutex<Option<(Listener, i64)>>,
+    disarm: Arc<AtomicBool>,
     state: Arc<Mutex<SessionState>>,
 }
 
 impl ClientSessions {
-    fn listen() -> windows::core::Result<Self> {
-        let _ = std::fs::write(
-            crate::diagnostics::path("wfd.log"),
-            "--- Wi-Fi Direct session started ---\n",
-        );
+    fn listen(custom_dhcp: bool) -> windows::core::Result<Self> {
+        wfd_log(&format!(
+            "--- Wi-Fi Direct session started (custom_dhcp={custom_dhcp}) ---"
+        ));
         let listener = Listener::new()?;
+        let disarm = Arc::new(AtomicBool::new(false));
         let state = Arc::new(Mutex::new(SessionState {
             next_id: 1,
             pending: Vec::new(),
             clients: Vec::new(),
         }));
         let weak = Arc::downgrade(&state);
+        let disarm_req = disarm.clone();
         let handler = TypedEventHandler::<Listener, RequestArgs>::new(move |_, args| {
+            if disarm_req.load(Ordering::Acquire) {
+                return Ok(());
+            }
             let request = args.ok()?.GetConnectionRequest()?;
             let id = request.DeviceInformation()?.Id()?;
             let started = std::time::Instant::now();
@@ -161,13 +207,15 @@ impl ClientSessions {
                         e.code().0 as u32,
                         e.message()
                     ));
-                    let _ = request.Close();
-                    return Err(e);
+                    // Do not call request.Close() here; in WinRT it rejects the peer
+                    // and triggers a tight reconnect loop in WlanSvc.
+                    drop(request);
+                    return Ok(());
                 }
             };
             let req_id = {
                 let Some(active) = weak.upgrade() else {
-                    let _ = request.Close();
+                    drop(request);
                     return Ok(());
                 };
                 let mut st = active.lock().unwrap_or_else(|e| e.into_inner());
@@ -179,10 +227,12 @@ impl ClientSessions {
             };
             let sessions = weak.clone();
             let sessions_err = weak.clone();
+            let disarm_cb = disarm_req.clone();
             let id_log = id.to_string();
             let res = op.when(move |result| {
                 let elapsed_ms = started.elapsed().as_millis();
-                // Extract and close the pending request & op handle after completion.
+                // Extract the pending request & op handle after completion and release
+                // by dropping rather than calling req.Close().
                 let pending_item = sessions.upgrade().and_then(|active| {
                     let mut st = active.lock().unwrap_or_else(|e| e.into_inner());
                     st.pending
@@ -196,10 +246,18 @@ impl ClientSessions {
                         wfd_log(&format!(
                             "FromIdAsync ok ({elapsed_ms}ms) id={id_log} status={status:?}"
                         ));
-                        let mut status_token = None;
-                        if let Some(active) = sessions.upgrade() {
-                            let weak_status = Arc::downgrade(&active);
+                        if status == Some(ClientStatus::Disconnected) {
+                            drop(client);
+                        } else if let Some(active) = sessions.upgrade() {
                             let dev_id = client.DeviceId().ok();
+                            let session_id = {
+                                let mut guard = active.lock().unwrap_or_else(|e| e.into_inner());
+                                let sid = guard.next_id;
+                                guard.next_id = guard.next_id.wrapping_add(1);
+                                sid
+                            };
+                            let weak_status = Arc::downgrade(&active);
+                            let dev_id_log = dev_id.clone();
                             let cb =
                                 TypedEventHandler::<Client, IInspectable>::new(move |sender, _| {
                                     let Some(dev) = sender.as_ref() else {
@@ -207,7 +265,7 @@ impl ClientSessions {
                                     };
                                     let st = dev.ConnectionStatus().ok();
                                     wfd_log(&format!(
-                                        "ConnectionStatusChanged id={dev_id:?} status={st:?}"
+                                        "ConnectionStatusChanged id={dev_id_log:?} session={session_id} status={st:?}"
                                     ));
                                     if st == Some(ClientStatus::Disconnected)
                                         && let Some(active) = weak_status.upgrade()
@@ -218,30 +276,56 @@ impl ClientSessions {
                                             guard
                                                 .clients
                                                 .iter()
-                                                .position(|(c, _)| {
-                                                    c.DeviceId().ok() == dev_id && dev_id.is_some()
-                                                })
+                                                .position(|(sid, _, _, _)| *sid == session_id)
                                                 .map(|pos| guard.clients.remove(pos))
                                         };
-                                        if let Some((c, tok)) = removed {
-                                            if let Some(t) = tok {
-                                                let _ = c.RemoveConnectionStatusChanged(t);
-                                            }
-                                            let _ = c.Close();
+                                        if let Some(entry) = removed {
+                                            release_client(entry);
                                         }
                                     }
                                     Ok(())
                                 });
-                            status_token = client.ConnectionStatusChanged(&cb).ok();
-                            active
-                                .lock()
-                                .unwrap_or_else(|e| e.into_inner())
-                                .clients
-                                .push((client, status_token));
+                            let status_token = client.ConnectionStatusChanged(&cb).ok();
+                            let mut stale = Vec::new();
+                            {
+                                let mut guard = active.lock().unwrap_or_else(|e| e.into_inner());
+                                if let Some(ref did) = dev_id {
+                                    let mut i = 0;
+                                    while i < guard.clients.len() {
+                                        if guard.clients[i].1.as_ref() == Some(did) {
+                                            stale.push(guard.clients.remove(i));
+                                        } else {
+                                            i += 1;
+                                        }
+                                    }
+                                }
+                                guard.clients.push((
+                                    session_id,
+                                    dev_id,
+                                    client.clone(),
+                                    status_token,
+                                ));
+                            }
+                            for entry in stale {
+                                release_client(entry);
+                            }
+                            if client.ConnectionStatus().ok() == Some(ClientStatus::Disconnected) {
+                                let removed = {
+                                    let mut guard =
+                                        active.lock().unwrap_or_else(|e| e.into_inner());
+                                    guard
+                                        .clients
+                                        .iter()
+                                        .position(|(sid, _, _, _)| *sid == session_id)
+                                        .map(|pos| guard.clients.remove(pos))
+                                };
+                                if let Some(entry) = removed {
+                                    release_client(entry);
+                                }
+                            }
                         } else {
-                            let _ = client.Close();
+                            drop(client);
                         }
-                        let _ = status_token;
                     }
                     Err(e) => {
                         wfd_log(&format!(
@@ -249,11 +333,15 @@ impl ClientSessions {
                             e.code().0 as u32,
                             e.message()
                         ));
+                        if custom_dhcp && elapsed_ms >= 15_000 {
+                            disarm_cb.store(true, Ordering::Release);
+                            wfd_log(
+                                "Custom DHCP: disarming WFD listener after timeout to avoid 30s reconnect loop",
+                            );
+                        }
                     }
                 }
-                if let Some((_, _op, req)) = pending_item {
-                    let _ = req.Close();
-                }
+                drop(pending_item);
             });
             if let Err(e) = res {
                 wfd_log(&format!(
@@ -269,9 +357,7 @@ impl ClientSessions {
                             .position(|(rid, _, _)| *rid == req_id)
                             .map(|pos| st.pending.remove(pos))
                     };
-                    if let Some((_, _op, req)) = removed {
-                        let _ = req.Close();
-                    }
+                    drop(removed);
                 }
                 return Err(e);
             }
@@ -279,8 +365,8 @@ impl ClientSessions {
         });
         let token = listener.ConnectionRequested(&handler)?;
         Ok(Self {
-            listener,
-            token,
+            listener: Mutex::new(Some((listener, token))),
+            disarm,
             state,
         })
     }
@@ -292,7 +378,7 @@ impl ClientSessions {
             .unwrap_or_else(|e| e.into_inner())
             .clients
             .iter()
-            .map(|(client, _)| client.clone())
+            .map(|(_, _, client, _)| client.clone())
             .collect::<Vec<_>>();
         let mut ips = vec![];
         for client in clients {
@@ -312,30 +398,44 @@ impl ClientSessions {
     }
 
     fn prune(&self) {
+        if self.disarm.load(Ordering::Acquire) {
+            let detached = self
+                .listener
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .take();
+            if let Some((listener, token)) = detached {
+                let _ = listener.RemoveConnectionRequested(token);
+            }
+        }
         let mut disconnected = Vec::new();
         {
             let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
             let mut i = 0;
             while i < st.clients.len() {
-                if st.clients[i].0.ConnectionStatus().ok() == Some(ClientStatus::Disconnected) {
+                if st.clients[i].2.ConnectionStatus().ok() == Some(ClientStatus::Disconnected) {
                     disconnected.push(st.clients.remove(i));
                 } else {
                     i += 1;
                 }
             }
         }
-        for (client, tok) in disconnected {
-            if let Some(t) = tok {
-                let _ = client.RemoveConnectionStatusChanged(t);
-            }
-            let _ = client.Close();
+        for entry in disconnected {
+            release_client(entry);
         }
     }
 }
 
 impl Drop for ClientSessions {
     fn drop(&mut self) {
-        let _ = self.listener.RemoveConnectionRequested(self.token);
+        if let Some((listener, token)) = self
+            .listener
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+        {
+            let _ = listener.RemoveConnectionRequested(token);
+        }
         let (pending, clients) = {
             let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
             (
@@ -346,7 +446,7 @@ impl Drop for ClientSessions {
         for (_, _op, req) in pending {
             let _ = req.Close();
         }
-        for (client, tok) in clients {
+        for (_, _, client, tok) in clients {
             if let Some(t) = tok {
                 let _ = client.RemoveConnectionStatusChanged(t);
             }
@@ -361,7 +461,7 @@ pub struct Direct {
     publisher: Publisher,
     pub ssid: HSTRING,
     pub passphrase: HSTRING,
-    pause: Option<super::shared_access::Pause>,
+    dhcp_mute: Option<super::rules::DhcpMute>,
     pub band_lease: Option<super::radio::BandLease>,
     public: Option<INetSharingConfiguration>,
     private: Option<INetSharingConfiguration>,
@@ -379,6 +479,7 @@ impl Drop for Direct {
         }
         self.sessions.take();
         self.server.take();
+        self.dhcp_mute.take();
         unsafe {
             for (slot, role, owned) in [
                 (&self.private, ICSSHARINGTYPE_PRIVATE, self.owns_private),
@@ -391,37 +492,20 @@ impl Drop for Direct {
                     let _ = cfg.DisableSharing();
                 }
             }
-            if let Some(cfg) = self.restore.take() {
-                if cfg.EnableSharing(ICSSHARINGTYPE_PUBLIC).is_ok()
-                    && let Some(p) = &self.private
-                    && !self.owns_private
-                    && !p.SharingEnabled().is_ok_and(|v| v.as_bool())
-                {
-                    let _ = p.EnableSharing(ICSSHARINGTYPE_PRIVATE);
-                }
+            if let Some(cfg) = self.restore.take()
+                && cfg.EnableSharing(ICSSHARINGTYPE_PUBLIC).is_ok()
+                && let Some(p) = &self.private
+                && !self.owns_private
+                && !p.SharingEnabled().is_ok_and(|v| v.as_bool())
+            {
+                let _ = p.EnableSharing(ICSSHARINGTYPE_PRIVATE);
             }
         }
         let _ = self.publisher.Stop();
-        if self.pause.is_some() || self.band_lease.is_some() {
+        if self.band_lease.is_some() {
             super::network::progress("Restoring Windows settings…", true);
         }
-        let pause = self.pause.take();
-        let band = self.band_lease.take();
-        match (pause, band) {
-            (Some(p), Some(mut b)) => {
-                b.begin_restore();
-                std::thread::scope(|s| {
-                    s.spawn(move || drop(p));
-                    s.spawn(move || drop(b));
-                });
-            }
-            (Some(p), None) => drop(p),
-            (None, Some(mut b)) => {
-                b.begin_restore();
-                drop(b);
-            }
-            (None, None) => {}
-        }
+        drop(self.band_lease.take());
     }
 }
 impl Direct {
@@ -443,19 +527,11 @@ impl Direct {
                 &password,
                 explicit,
                 None,
+                false,
                 resolved_source.clone(),
             ) {
                 Err(e) if attempt < 2 && e.to_string().starts_with("ICS target:") => {
-                    let deadline = std::time::Instant::now() + Duration::from_millis(1500);
-                    while std::time::Instant::now() < deadline {
-                        if super::network::cancelled() {
-                            return Err("Startup cancelled.".into());
-                        }
-                        if direct_adapter().is_none() {
-                            break;
-                        }
-                        sleep(Duration::from_millis(20));
-                    }
+                    wait_for_direct_clear(Duration::from_millis(1500), Duration::from_millis(20))?;
                 }
                 result => return result,
             }
@@ -468,13 +544,14 @@ impl Direct {
         password: &HSTRING,
         explicit: bool,
         pool: Option<super::dhcp::Pool>,
+        windows_dhcp: bool,
         resolved_source: Option<super::adapter::Source>,
     ) -> Result<Self> {
         if pool.is_some() && !super::port::installed() {
             return Err("Rust router requires Npcap.".into());
         }
         let (ap, id) = Self::advertise(name, password)?;
-        ap.attach(id, source, explicit, pool, resolved_source)
+        ap.attach(id, source, explicit, pool, windows_dhcp, resolved_source)
     }
     // Probe before starting DHCP or ICS. Windows chooses the channel on each
     // publication. Only the final publisher may take ownership of sharing.
@@ -484,6 +561,7 @@ impl Direct {
         password: &HSTRING,
         explicit: bool,
         pool: Option<super::dhcp::Pool>,
+        windows_dhcp: bool,
         resolved_source: Option<super::adapter::Source>,
     ) -> Result<Self> {
         use super::radio::{BandLease, low_five};
@@ -495,6 +573,27 @@ impl Direct {
             .any(|a| a == "--share-test")
             .then(|| crate::diagnostics::new_log("channels.log"))
             .flatten();
+        if super::radio::wifi_connected() {
+            return if pool.is_some() {
+                Self::publish(
+                    source,
+                    name,
+                    password,
+                    explicit,
+                    pool,
+                    windows_dhcp,
+                    resolved_source,
+                )
+            } else {
+                Self::start(
+                    source,
+                    name.clone(),
+                    password.clone(),
+                    explicit,
+                    resolved_source,
+                )
+            };
+        }
         let mut guard = BandLease::acquire(2)?.ok_or("Radio unavailable.")?;
         for band in [2, 1] {
             if super::network::cancelled() {
@@ -509,16 +608,7 @@ impl Direct {
                 false,
             );
             if band == 1 {
-                let deadline = std::time::Instant::now() + Duration::from_secs(5);
-                while std::time::Instant::now() < deadline {
-                    if super::network::cancelled() {
-                        return Err("Startup cancelled.".into());
-                    }
-                    if direct_adapter().is_none() {
-                        break;
-                    }
-                    sleep(Duration::from_millis(15));
-                }
+                wait_for_direct_clear(Duration::from_secs(5), Duration::from_millis(15))?;
                 guard.fallback_to_24()?;
             }
             for _ in 0..4 {
@@ -536,8 +626,12 @@ impl Direct {
                 match selected {
                     Ok((mut ap, id, ch)) if band == 1 || low_five(ch) => {
                         ap.band_lease = Some(guard);
-                        let ap = ap.attach(id, source, explicit, pool, resolved_source)?;
-                        let current = ap.band_lease.as_ref().unwrap().verify(ap.index, band)?;
+                        let ap =
+                            ap.attach(id, source, explicit, pool, windows_dhcp, resolved_source)?;
+                        let Some(lease) = ap.band_lease.as_ref() else {
+                            return Err("Radio unavailable.".into());
+                        };
+                        let current = lease.verify(ap.index, band)?;
                         if band == 2 && !low_five(current) {
                             return Err("Channel changed. Try 2.4 GHz.".into());
                         }
@@ -552,16 +646,7 @@ impl Direct {
                     }
                     Err(e) => return Err(e),
                 }
-                let deadline = std::time::Instant::now() + Duration::from_secs(5);
-                while std::time::Instant::now() < deadline {
-                    if super::network::cancelled() {
-                        return Err("Startup cancelled.".into());
-                    }
-                    if direct_adapter().is_none() {
-                        break;
-                    }
-                    sleep(Duration::from_millis(15));
-                }
+                wait_for_direct_clear(Duration::from_secs(5), Duration::from_millis(15))?;
             }
         }
         Err("Could not start a compatible channel.".into())
@@ -636,13 +721,21 @@ impl Direct {
                 Ok(())
             });
         let status_token = publisher.StatusChanged(&status_handler).ok();
+        struct StatusGuard<'a>(&'a Publisher, Option<i64>);
+        impl Drop for StatusGuard<'_> {
+            fn drop(&mut self) {
+                if let Some(token) = self.1.take() {
+                    let _ = self.0.RemoveStatusChanged(token);
+                }
+            }
+        }
         let mut ap = Self {
-            sessions: Some(ClientSessions::listen()?),
+            sessions: None,
             publisher,
             ssid: name.clone(),
             passphrase: password.clone(),
             band_lease: None,
-            pause: None,
+            dhcp_mute: None,
             public: None,
             private: None,
             source: String::new(),
@@ -652,20 +745,12 @@ impl Direct {
             owns_private: false,
             index: 0,
         };
-        let remove_handler = |p: &Publisher| {
-            if let Some(token) = status_token {
-                let _ = p.RemoveStatusChanged(token);
-            }
-        };
-        if let Err(e) = ap.publisher.Start() {
-            remove_handler(&ap.publisher);
-            return Err(e.into());
-        }
+        let _status_guard = StatusGuard(&ap.publisher, status_token);
+        ap.publisher.Start()?;
         let deadline = std::time::Instant::now() + Duration::from_secs(8);
         let (lock, cvar) = &*signal;
         loop {
             if super::network::cancelled() {
-                remove_handler(&ap.publisher);
                 return Err("Startup cancelled.".into());
             }
             let remaining = deadline.saturating_duration_since(std::time::Instant::now());
@@ -684,13 +769,11 @@ impl Direct {
                     *reason = code;
                     wfd_log(&format!("Publisher aborted: WiFiDirectError={}", code.0));
                 }
-                drop(event);
-                remove_handler(&ap.publisher);
                 return Ok(None);
             }
             if state == Status::Started {
                 if let Some((id, index)) = direct_adapter() {
-                    remove_handler(&ap.publisher);
+                    drop(_status_guard);
                     ap.index = index;
                     return Ok(Some((ap, id)));
                 }
@@ -700,7 +783,6 @@ impl Direct {
             let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
             let _ = cvar.wait_timeout(guard, remaining.min(Duration::from_millis(25)));
         }
-        remove_handler(&ap.publisher);
         Err("No active Wi-Fi Direct interface.".into())
     }
     fn attach(
@@ -709,6 +791,7 @@ impl Direct {
         source: GUID,
         explicit: bool,
         pool: Option<super::dhcp::Pool>,
+        windows_dhcp: bool,
         resolved_source: Option<super::adapter::Source>,
     ) -> Result<Self> {
         if let Some(pool) = pool {
@@ -723,43 +806,66 @@ impl Direct {
                     .any(|ip| ports.contains(ip)))
             };
             if !matching_listener(self.index)? {
-                let sa_state = super::shared_access::service_state();
-                if matches!(sa_state, Some(SERVICE_START_PENDING | SERVICE_RUNNING)) {
-                    // Only wait briefly if SharedAccess is actively running/starting.
-                    let deadline = std::time::Instant::now() + Duration::from_millis(500);
-                    while std::time::Instant::now() < deadline {
-                        if super::network::cancelled() {
-                            return Err("Startup cancelled.".into());
-                        }
-                        if matching_listener(self.index)? {
-                            break;
-                        }
-                        if !matches!(
-                            super::shared_access::service_state(),
-                            Some(SERVICE_START_PENDING | SERVICE_RUNNING)
-                        ) {
-                            break;
-                        }
-                        sleep(Duration::from_millis(15));
+                let deadline = std::time::Instant::now() + Duration::from_millis(1500);
+                let mut waited_for_start = 0u32;
+                while std::time::Instant::now() < deadline {
+                    if super::network::cancelled() {
+                        return Err("Startup cancelled.".into());
                     }
+                    if matching_listener(self.index)? {
+                        break;
+                    }
+                    let running = matches!(
+                        super::shared_access::service_state(),
+                        Some(SERVICE_START_PENDING | SERVICE_RUNNING)
+                    );
+                    if !running {
+                        // Allow a brief grace window for WlanSvc to launch SharedAccess.
+                        if waited_for_start >= 150 {
+                            break;
+                        }
+                        waited_for_start += 15;
+                    }
+                    sleep(Duration::from_millis(15));
                 }
             }
-            let windows_dhcp = super::shared_access::use_windows_dhcp(self.index)?;
-            if !windows_dhcp {
-                self.pause = super::shared_access::Pause::offer(self.index)?;
-            }
+            let has_win_dhcp = super::shared_access::standalone(self.index)?;
+            let dhcp_muted = if windows_dhcp {
+                if !has_win_dhcp {
+                    return Err(
+                        "Windows DHCP is unavailable. Switch to HotSoul DHCP in Network → Settings."
+                            .into(),
+                    );
+                }
+                self.sessions = Some(ClientSessions::listen(false)?);
+                false
+            } else if has_win_dhcp {
+                // Keep SharedAccess running so WlanSvc still receives lease reports,
+                // while muting its outbound UDP 67->68 packets strictly on this adapter
+                // so clients only receive HotSoul's custom DHCP settings.
+                self.dhcp_mute = Some(super::rules::DhcpMute::install(self.index)?);
+                self.sessions = Some(ClientSessions::listen(true)?);
+                true
+            } else {
+                // Without SharedAccess running, calling WiFiDirectDevice::FromIdAsync
+                // always times out after 30s and triggers WlanSvc deauthentication.
+                false
+            };
             super::network::progress("Starting Rust router…", false);
-            let (server, name) = super::dhcp::Server::start(
-                self.index,
+            let (server, name) = super::dhcp::Server::start(super::dhcp::ServerOptions {
+                index: self.index,
                 id,
                 source,
                 pool,
                 resolved_source,
                 windows_dhcp,
-            )?;
+                dhcp_muted,
+                auto_uplink: !explicit,
+            })?;
             self.source = name;
             self.server = Some(server);
         } else {
+            self.sessions = Some(ClientSessions::listen(false)?);
             super::network::progress("Connecting Windows ICS…", false);
             self.share(source, id, explicit)?;
         }
@@ -782,14 +888,14 @@ impl Direct {
             }
             let alias =
                 String::from_utf16_lossy(row.Alias.split(|v| *v == 0).next().unwrap_or_default());
-            let mut upstream = windows_sys::core::GUID {
+            let upstream = windows_sys::core::GUID {
                 data1: source.data1,
                 data2: source.data2,
                 data3: source.data3,
                 data4: source.data4,
             };
             let mut wan = MIB_IF_ROW2::default();
-            let wan_name = if ConvertInterfaceGuidToLuid(&mut upstream, &mut wan.InterfaceLuid) == 0
+            let wan_name = if ConvertInterfaceGuidToLuid(&upstream, &mut wan.InterfaceLuid) == 0
                 && GetIfEntry2(&mut wan) == 0
             {
                 String::from_utf16_lossy(wan.Alias.split(|v| *v == 0).next().unwrap_or_default())
@@ -837,7 +943,8 @@ impl Direct {
             }
             let private = inside.ok_or("ICS cannot find Wi-Fi Direct.")?;
             self.source = wan_name;
-            let public = outside.ok_or("Source not available to Windows ICS.")?;
+            let public =
+                outside.ok_or("Source not available to Windows ICS. Use Rust router for VPNs.")?;
             if assigned.is_none()
                 && private.SharingEnabled()?.as_bool()
                 && private.SharingConnectionType()? == ICSSHARINGTYPE_PRIVATE
@@ -928,14 +1035,13 @@ impl Direct {
         Self::neighbors(index, false)
             .into_iter()
             .map(|(p, ip)| Device {
-                mac: format!(
-                    "{:02X}:{:02X}:{:02X}:{:02X}:{:02X}:{:02X}",
-                    p[0], p[1], p[2], p[3], p[4], p[5]
-                ),
+                mac: format_mac(p),
                 ip: ip.to_string(),
                 rate: 0,
                 name: String::new(),
                 speed: String::new(),
+                usage: Default::default(),
+                limits: Default::default(),
             })
             .collect()
     }
@@ -956,8 +1062,10 @@ impl Direct {
                 })
                 .filter_map(|r| {
                     let ip = Ipv4Addr::from(r.Address.Ipv4.sin_addr.S_un.S_addr.to_ne_bytes());
-                    ip.is_private()
-                        .then(|| (r.PhysicalAddress[..6].try_into().unwrap(), ip))
+                    if !ip.is_private() {
+                        return None;
+                    }
+                    r.PhysicalAddress[..6].try_into().ok().map(|mac| (mac, ip))
                 })
                 .collect();
             FreeMibTable(table.cast());

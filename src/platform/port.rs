@@ -23,17 +23,13 @@ impl PacketWait {
         if event.is_null() || event == INVALID_HANDLE_VALUE {
             return None;
         }
-        let timer = unsafe {
-            CreateWaitableTimerExW(
-                std::ptr::null(),
-                std::ptr::null(),
-                CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
-                TIMER_ALL_ACCESS,
-            )
-        };
-        if timer.is_null() {
-            return None;
-        }
+        // Older Windows builds reject the high-resolution flag.
+        let timer = [CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, 0]
+            .into_iter()
+            .map(|flags| unsafe {
+                CreateWaitableTimerExW(std::ptr::null(), std::ptr::null(), flags, TIMER_ALL_ACCESS)
+            })
+            .find(|timer| !timer.is_null())?;
         Some(Self {
             event,
             timer,
@@ -41,16 +37,19 @@ impl PacketWait {
         })
     }
     fn wait(&self, delay: Duration) -> Option<u32> {
-        let due = -(delay.as_nanos() as i64 / 100).max(1);
+        let ticks = (delay.as_nanos() / 100).clamp(1, i64::MAX as u128) as i64;
+        let due = -ticks;
         let has_stop = !self.stop_event.is_null() && self.stop_event != INVALID_HANDLE_VALUE;
         let handles = [self.event, self.timer, self.stop_event];
         let count = if has_stop { 3 } else { 2 };
+        let timeout_ms = u32::try_from(delay.as_millis())
+            .unwrap_or(u32::MAX - 20)
+            .saturating_add(20);
         unsafe {
             if SetWaitableTimer(self.timer, &due, 0, None, std::ptr::null(), 0) == 0 {
                 return None;
             }
-            let result =
-                WaitForMultipleObjects(count, handles.as_ptr(), 0, delay.as_millis() as u32 + 20);
+            let result = WaitForMultipleObjects(count, handles.as_ptr(), 0, timeout_ms);
             (result != WAIT_FAILED).then_some(result)
         }
     }
@@ -122,11 +121,18 @@ unsafe impl Send for WpcapApi {}
 unsafe impl Sync for WpcapApi {}
 
 fn wpcap() -> std::result::Result<&'static WpcapApi, &'static str> {
-    static API: OnceLock<std::result::Result<WpcapApi, &'static str>> = OnceLock::new();
-    match API.get_or_init(|| unsafe {
+    static API: OnceLock<WpcapApi> = OnceLock::new();
+    if let Some(api) = API.get() {
+        return Ok(api);
+    }
+    // Cache only successful loads so installing Npcap does not require a restart.
+    let api = unsafe {
         // Search only the installed Npcap directory and System32.
-        let lib = Library::load_with_flags(path(), 0x100 | 0x800)
-            .map_err(|_| "Npcap unavailable in System32.")?;
+        let lib = Library::load_with_flags(
+            path().ok_or("Windows system folder unavailable.")?,
+            0x100 | 0x800,
+        )
+        .map_err(|_| "Npcap unavailable in System32.")?;
         let open_live = *lib
             .get::<PcapOpenLive>(b"pcap_open_live\0")
             .map_err(|_| "Npcap missing pcap_open_live.")?;
@@ -189,7 +195,7 @@ fn wpcap() -> std::result::Result<&'static WpcapApi, &'static str> {
             .get::<PcapSendQueueDestroy>(b"pcap_sendqueue_destroy\0")
             .ok()
             .map(|s| *s);
-        Ok(WpcapApi {
+        WpcapApi {
             _lib: lib,
             open_live,
             create,
@@ -211,11 +217,9 @@ fn wpcap() -> std::result::Result<&'static WpcapApi, &'static str> {
             sq_queue,
             sq_transmit,
             sq_destroy,
-        })
-    }) {
-        Ok(api) => Ok(api),
-        Err(msg) => Err(msg),
-    }
+        }
+    };
+    Ok(API.get_or_init(|| api))
 }
 
 struct Batch {
@@ -241,11 +245,17 @@ impl Batch {
             destroy,
         })
     }
-    fn submit(&mut self, h: Handle, frames: &[Vec<u8>]) -> usize {
+    /// Returns `(queued, sent)` frame counts. Stops queueing cleanly when the
+    /// 128 KB send queue fills up so bursts transmit in chunks instead of
+    /// discarding the whole batch.
+    fn submit(&mut self, h: Handle, frames: &[Vec<u8>]) -> (usize, usize) {
         unsafe {
             (*self.q).len = 0;
+            let mut queued = 0;
             for b in frames {
-                let n = b.len() as u32;
+                let Ok(n) = u32::try_from(b.len()) else {
+                    break;
+                };
                 let header = Header {
                     seconds: 0,
                     micros: 0,
@@ -253,18 +263,29 @@ impl Batch {
                     length: n,
                 };
                 if (self.enqueue)(self.q, &header, b.as_ptr()) != 0 {
-                    return 0;
+                    break;
                 }
+                queued += 1;
             }
-            let sent = (self.transmit)(h, self.q, 0);
-            let mut bytes = 0;
-            frames
+            if queued == 0 {
+                return (0, 0);
+            }
+            let sent_bytes = (self.transmit)(h, self.q, 0) as usize;
+            let mut bytes = 0usize;
+            let sent = frames[..queued]
                 .iter()
                 .take_while(|b| {
-                    bytes += size_of::<Header>() + b.len();
-                    bytes <= sent as usize
+                    let Some(next) = bytes
+                        .checked_add(size_of::<Header>())
+                        .and_then(|v| v.checked_add(b.len()))
+                    else {
+                        return false;
+                    };
+                    bytes = next;
+                    bytes <= sent_bytes
                 })
-                .count()
+                .count();
+            (queued, sent)
         }
     }
 }
@@ -292,17 +313,22 @@ impl Drop for Port {
 unsafe extern "system" {
     fn GetSystemDirectoryW(buf: *mut u16, n: u32) -> u32;
 }
-pub fn system_dir() -> std::path::PathBuf {
-    let mut buf = [0; 260];
-    let n = unsafe { GetSystemDirectoryW(buf.as_mut_ptr(), 260) } as usize;
-    assert!(n > 0 && n < 260);
-    std::path::PathBuf::from(String::from_utf16_lossy(&buf[..n]))
-}
-fn path() -> std::path::PathBuf {
-    system_dir().join(r"Npcap\wpcap.dll")
+fn path() -> Option<std::path::PathBuf> {
+    use std::os::windows::ffi::OsStringExt;
+    let mut wide = vec![0u16; 260];
+    let mut n = unsafe { GetSystemDirectoryW(wide.as_mut_ptr(), wide.len() as u32) } as usize;
+    if n >= wide.len() {
+        wide.resize(n, 0);
+        n = unsafe { GetSystemDirectoryW(wide.as_mut_ptr(), wide.len() as u32) } as usize;
+    }
+    if n == 0 || n >= wide.len() {
+        return None;
+    }
+    let system = std::path::PathBuf::from(std::ffi::OsString::from_wide(&wide[..n]));
+    Some(system.join(r"Npcap\wpcap.dll"))
 }
 pub fn installed() -> bool {
-    path().is_file()
+    path().is_some_and(|p| p.is_file())
 }
 impl Port {
     pub fn open(id: GUID, stop_event: Handle) -> Result<Self> {
@@ -408,28 +434,42 @@ impl Port {
         }
     }
     pub fn write_frames(&mut self, frames: &[Vec<u8>]) -> Result<()> {
-        let mut sent = 0;
+        let mut offset = 0;
         if frames.len() > 1
             && let Some(batch) = self.batch.as_mut()
         {
-            sent = batch.submit(self.h, frames);
-            if sent > 0 {
-                self.batches += 1;
-            }
-            // Only disable batching if sendqueue appears unsupported on a small batch.
-            if sent == 0 && frames.len() <= 8 {
-                self.batch = None;
+            while offset + 1 < frames.len() {
+                let (queued, sent) = batch.submit(self.h, &frames[offset..]);
+                if sent > 0 {
+                    self.batches += 1;
+                    offset += sent;
+                    if sent < queued {
+                        // Partial transmit: finish this call with single sends.
+                        break;
+                    }
+                } else {
+                    // Only disable batching if sendqueue appears unsupported on a small batch.
+                    if offset == 0 && frames.len() <= 8 {
+                        self.batch = None;
+                    }
+                    break;
+                }
             }
         }
-        for b in &frames[sent..] {
+        for b in &frames[offset..] {
             self.write(b)?;
             self.singles += 1;
         }
-        self.bytes += frames.iter().map(|b| b.len() as u64).sum::<u64>();
+        let mut total = 0u64;
+        for b in frames {
+            total += b.len() as u64;
+        }
+        self.bytes += total;
         Ok(())
     }
     fn write(&mut self, b: &[u8]) -> Result<()> {
-        if unsafe { (self.api.send)(self.h, b.as_ptr(), b.len() as i32) } != 0 {
+        let len = i32::try_from(b.len()).map_err(|_| "Wi-Fi Direct frame too large.")?;
+        if unsafe { (self.api.send)(self.h, b.as_ptr(), len) } != 0 {
             return Err("Wi-Fi Direct send failed.".into());
         }
         Ok(())

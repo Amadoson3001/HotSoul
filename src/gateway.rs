@@ -21,23 +21,47 @@ pub type Mac = [u8; 6];
 pub const GW: Ip = Ip::new(192, 168, 213, 1);
 #[derive(Default)]
 struct FxHasher(u64);
+impl FxHasher {
+    #[inline]
+    fn mix(&mut self, word: u64) {
+        const K: u64 = 0x517c_c1b7_2722_0a95;
+        self.0 = (self.0.rotate_left(5) ^ word).wrapping_mul(K);
+    }
+}
 impl std::hash::Hasher for FxHasher {
     #[inline]
     fn write(&mut self, mut bytes: &[u8]) {
-        const K: u64 = 0x517c_c1b7_2722_0a95;
         while bytes.len() >= 8 {
-            let word = u64::from_ne_bytes(bytes[..8].try_into().unwrap());
-            self.0 = (self.0.rotate_left(5) ^ word).wrapping_mul(K);
+            self.mix(u64::from_ne_bytes(bytes[..8].try_into().unwrap()));
             bytes = &bytes[8..];
         }
         if bytes.len() >= 4 {
-            let word = u32::from_ne_bytes(bytes[..4].try_into().unwrap()) as u64;
-            self.0 = (self.0.rotate_left(5) ^ word).wrapping_mul(K);
+            self.mix(u32::from_ne_bytes(bytes[..4].try_into().unwrap()) as u64);
             bytes = &bytes[4..];
         }
         for &b in bytes {
-            self.0 = (self.0.rotate_left(5) ^ b as u64).wrapping_mul(K);
+            self.mix(b as u64);
         }
+    }
+    #[inline]
+    fn write_u8(&mut self, i: u8) {
+        self.mix(i as u64);
+    }
+    #[inline]
+    fn write_u16(&mut self, i: u16) {
+        self.mix(i as u64);
+    }
+    #[inline]
+    fn write_u32(&mut self, i: u32) {
+        self.mix(i as u64);
+    }
+    #[inline]
+    fn write_u64(&mut self, i: u64) {
+        self.mix(i);
+    }
+    #[inline]
+    fn write_usize(&mut self, i: usize) {
+        self.mix(i as u64);
     }
     #[inline]
     fn finish(&self) -> u64 {
@@ -137,7 +161,7 @@ fn stack(ip: Ip, gateway: Ip) -> (Interface, Link) {
 // 256 KiB per direction enables TCP window scaling (shift 2) without
 // oversized bursts that overflow the Wi-Fi Direct adapter's transmit queue.
 const TCP_BUFFER: usize = 262_144;
-const UDP_BUFFER: usize = 1 << 20;
+const OS_SOCKET_BUFFER: usize = 1 << 20;
 const MAX_FRAMES_PER_TICK: usize = 32;
 fn endpoint() -> tcp::Socket<'static> {
     let mut s = tcp::Socket::new(
@@ -159,6 +183,9 @@ pub struct Uplink {
 }
 impl Uplink {
     fn socket(&self, kind: Type) -> io::Result<Socket> {
+        if self.ip.is_unspecified() {
+            return Err(io::ErrorKind::NotConnected.into());
+        }
         let s = Socket::new(Domain::IPV4, kind, None)?;
         #[cfg(windows)]
         if self.index != 0 {
@@ -182,8 +209,8 @@ impl Uplink {
             s.set_tcp_nodelay(true)?;
         }
         // Winsock defaults (~64 KiB) stall high-bandwidth flows between polls.
-        let _ = s.set_recv_buffer_size(UDP_BUFFER);
-        let _ = s.set_send_buffer_size(UDP_BUFFER);
+        let _ = s.set_recv_buffer_size(OS_SOCKET_BUFFER);
+        let _ = s.set_send_buffer_size(OS_SOCKET_BUFFER);
         s.bind(&Addr::new(self.ip, 0).into())?;
         s.set_nonblocking(true)?;
         Ok(s)
@@ -197,7 +224,12 @@ struct Stream {
     fin: bool,
 }
 impl Stream {
-    fn pump(&mut self, s: &mut tcp::Socket, stats: &mut Stats) -> io::Result<()> {
+    fn pump(
+        &mut self,
+        s: &mut tcp::Socket,
+        stats: &mut Stats,
+        #[cfg(windows)] poll_revents: Option<i16>,
+    ) -> io::Result<()> {
         if !self.connected {
             if self.started.elapsed() > Duration::from_secs(12) {
                 return Err(io::ErrorKind::TimedOut.into());
@@ -207,22 +239,32 @@ impl Stream {
             {
                 use std::os::windows::io::AsRawSocket;
                 use windows_sys::Win32::Networking::WinSock::*;
-                let mut poll = WSAPOLLFD {
-                    fd: self.wan.as_raw_socket() as SOCKET,
-                    events: POLLWRNORM,
-                    revents: 0,
-                };
-                match unsafe { WSAPoll(&mut poll, 1, 0) } {
-                    0 => return Ok(()),
-                    SOCKET_ERROR => {
-                        return Err(io::Error::from_raw_os_error(unsafe { WSAGetLastError() }));
+                let revents = match poll_revents {
+                    Some(r) => r,
+                    None => {
+                        let mut poll = WSAPOLLFD {
+                            fd: self.wan.as_raw_socket() as SOCKET,
+                            events: POLLWRNORM,
+                            revents: 0,
+                        };
+                        match unsafe { WSAPoll(&mut poll, 1, 0) } {
+                            0 => return Ok(()),
+                            SOCKET_ERROR => {
+                                return Err(io::Error::from_raw_os_error(unsafe {
+                                    WSAGetLastError()
+                                }));
+                            }
+                            _ => poll.revents,
+                        }
                     }
-                    _ => {}
+                };
+                if revents == 0 {
+                    return Ok(());
                 }
                 if let Some(e) = self.wan.take_error()? {
                     return Err(e);
                 }
-                if poll.revents & POLLWRNORM == 0 {
+                if revents & POLLWRNORM == 0 {
                     return Err(io::ErrorKind::NotConnected.into());
                 }
             }
@@ -291,6 +333,58 @@ fn transfer(r: io::Result<usize>) -> (usize, io::Result<()>) {
         Err(e) => (0, Err(e)),
     }
 }
+/// An equal pair of hours means all day. Traffic is counted in Ethernet bytes.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Limits {
+    pub up: u32,
+    pub down: u32,
+    pub quota_mb: u32,
+    pub from_utc: u8,
+    pub until_utc: u8,
+}
+impl Limits {
+    pub fn valid(self) -> bool {
+        self.up <= 1000 && self.down <= 1000 && self.from_utc < 24 && self.until_utc < 24
+    }
+    fn available(self, hour: u8) -> bool {
+        match self.from_utc.cmp(&self.until_utc) {
+            std::cmp::Ordering::Equal => true,
+            std::cmp::Ordering::Less => (self.from_utc..self.until_utc).contains(&hour),
+            std::cmp::Ordering::Greater => hour >= self.from_utc || hour < self.until_utc,
+        }
+    }
+}
+fn utc_hour() -> u8 {
+    ((std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
+        / 3600)
+        % 24) as u8
+}
+#[derive(Default, Clone, Copy)]
+struct Bucket {
+    credit: f64,
+    last: Option<Instant>,
+}
+impl Bucket {
+    fn accept(&mut self, rate: u32, n: usize, now: Instant) -> bool {
+        if rate == 0 {
+            return true;
+        }
+        let bytes = rate as f64 * 125000.;
+        let elapsed = self
+            .last
+            .replace(now)
+            .map_or(0.1, |t| now.saturating_duration_since(t).as_secs_f64());
+        self.credit = (self.credit + elapsed * bytes).min(bytes * 0.1);
+        if self.credit < n as f64 {
+            return false;
+        }
+        self.credit -= n as f64;
+        true
+    }
+}
 struct Client {
     mac: Mac,
     name: String,
@@ -298,6 +392,10 @@ struct Client {
     rate: i32,
     credit: f64,
     last: Instant,
+    limits: Limits,
+    buckets: [Bucket; 2],
+    used: [u64; 2],
+    scheduled: bool,
     window_rx: u64,
     window_tx: u64,
     rx_bps: u32,
@@ -305,6 +403,26 @@ struct Client {
     rate_at: Instant,
 }
 impl Client {
+    fn paused(&self) -> bool {
+        !self.scheduled
+            || (self.limits.quota_mb > 0
+                && self.used.iter().sum::<u64>() >= self.limits.quota_mb as u64 * 1_000_000)
+    }
+    fn admit(&mut self, n: usize, now: Instant, direction: usize) -> bool {
+        if self.paused() || self.rate < 0 {
+            return false;
+        }
+        let quota = self.limits.quota_mb as u64 * 1_000_000;
+        if quota > 0 && self.used.iter().sum::<u64>() + n as u64 > quota {
+            return false;
+        }
+        let rate = [self.limits.up, self.limits.down][direction];
+        if !self.buckets[direction].accept(rate, n, now) || !self.allow_at(n, now) {
+            return false;
+        }
+        self.used[direction] += n as u64;
+        true
+    }
     #[cfg(test)]
     fn allow(&mut self, n: usize) -> bool {
         self.allow_at(n, Instant::now())
@@ -350,6 +468,9 @@ pub struct Gateway {
     pool: Pool,
     leases: Leases,
     policies: FxHashMap<Mac, i32>,
+    limits: FxHashMap<Mac, Limits>,
+    previous_usage: FxHashMap<Mac, [u64; 2]>,
+    approval: bool,
     clients: FxHashMap<Ip, Client>,
     udp: FxHashMap<Flow, (UdpSocket, Instant)>,
     tcp: FxHashMap<Flow, Stream>,
@@ -358,8 +479,12 @@ pub struct Gateway {
     set: SocketSet<'static>,
     start: Instant,
     next_expiry_check: Instant,
+    last_udp_reply: Option<Instant>,
+    tcp_streak: u8,
     frames: Vec<Vec<u8>>,
     neighbor_requests: Vec<(Mac, Ip)>,
+    #[cfg(windows)]
+    poll_fds: Vec<windows_sys::Win32::Networking::WinSock::WSAPOLLFD>,
 }
 #[inline]
 fn fill_ethernet(frame: &mut [u8], dst: Mac, src: Mac, kind: u16) {
@@ -367,6 +492,7 @@ fn fill_ethernet(frame: &mut [u8], dst: Mac, src: Mac, kind: u16) {
     frame[6..12].copy_from_slice(&src);
     frame[12..14].copy_from_slice(&kind.to_be_bytes());
 }
+#[cfg(test)]
 fn ethernet(dst: Mac, src: Mac, kind: u16, data: &[u8]) -> Vec<u8> {
     let mut b = Vec::with_capacity(ETH_HDR + data.len());
     b.extend(dst);
@@ -425,6 +551,9 @@ impl Gateway {
             pool,
             leases: Leases::default(),
             policies: FxHashMap::default(),
+            limits: FxHashMap::default(),
+            previous_usage: FxHashMap::default(),
+            approval: false,
             clients: FxHashMap::default(),
             udp: FxHashMap::default(),
             tcp: FxHashMap::default(),
@@ -433,9 +562,19 @@ impl Gateway {
             set: SocketSet::new(vec![]),
             start: Instant::now(),
             next_expiry_check: Instant::now() + Duration::from_secs(1),
+            last_udp_reply: None,
+            tcp_streak: 0,
             frames: vec![],
             neighbor_requests: vec![],
+            #[cfg(windows)]
+            poll_fds: vec![],
         }
+    }
+    #[inline]
+    fn is_client_ip(&self, ip: Ip) -> bool {
+        ip.octets()[..3] == self.gateway.octets()[..3]
+            && ip != self.gateway
+            && !matches!(ip.octets()[3], 0 | 1 | 255)
     }
     pub fn take_neighbor_requests(&mut self) -> Vec<(Mac, Ip)> {
         std::mem::take(&mut self.neighbor_requests)
@@ -449,6 +588,7 @@ impl Gateway {
             .map(|(ip, c)| (c.mac, *ip, c.rate, c.name.as_str(), c.rx_bps, c.tx_bps))
     }
     fn clear(&mut self, ip: Ip) {
+        let octets = ip.octets();
         self.udp.retain(|k, _| *k.source.ip() != ip);
         self.tcp.retain(|k, v| {
             if *k.source.ip() == ip {
@@ -458,8 +598,35 @@ impl Gateway {
                 true
             }
         });
-        self.frames
-            .retain(|b| b.len() < 34 || b[30..34] != ip.octets());
+        let pool = &mut self.link.pool;
+        self.frames.retain_mut(|b| {
+            let drop_frame = b.len() >= 34 && b[12..14] == [8, 0] && b[30..34] == octets;
+            if drop_frame && pool.len() < MAX_POOL {
+                pool.push(std::mem::take(b));
+            }
+            !drop_frame
+        });
+    }
+    pub fn require_approval(&mut self, enabled: bool) {
+        self.approval = enabled;
+    }
+    pub fn restore(&mut self, mac: Mac, rate: i32, limits: Limits) -> bool {
+        if !limits.valid() || !(-1..=1000).contains(&rate) {
+            return false;
+        }
+        self.policies.insert(mac, rate);
+        self.limits.insert(mac, limits);
+        if let Some(c) = self.clients.values_mut().find(|c| c.mac == mac) {
+            c.limits = limits;
+            c.scheduled = limits.available(utc_hour());
+            c.buckets = Default::default();
+        }
+        true
+    }
+    pub fn usage(&self, ip: Ip) -> Option<([u64; 2], Limits, bool)> {
+        self.clients
+            .get(&ip)
+            .map(|c| (c.used, c.limits, c.paused()))
     }
     pub fn policy(&mut self, mac: Mac, ip: Ip, rate: i32) -> bool {
         if !(-1..=1000).contains(&rate) {
@@ -468,10 +635,10 @@ impl Gateway {
         let Some(c) = self.clients.get_mut(&ip) else {
             return false;
         };
-        if c.mac != mac {
+        if c.mac != mac || (c.rate < 0 && rate > 0) {
             return false;
         }
-        if rate == 0 {
+        if rate == 0 && !self.approval {
             self.policies.remove(&mac);
         } else {
             self.policies.insert(mac, rate);
@@ -484,6 +651,7 @@ impl Gateway {
         true
     }
     fn register(&mut self, mac: Mac, ip: Ip, name: String, now: Instant, expiry: Instant) {
+        self.pending_neighbor.remove(&ip);
         if let Some(c) = self.clients.get_mut(&ip).filter(|c| c.mac == mac) {
             c.expiry = expiry;
             if !name.is_empty() {
@@ -492,13 +660,25 @@ impl Gateway {
         } else {
             self.remove(mac);
             self.clear(ip);
+            if let Some(old) = self.clients.remove(&ip) {
+                self.previous_usage.insert(old.mac, old.used);
+            }
+            let limits = self.limits.get(&mac).copied().unwrap_or_default();
             self.clients.insert(
                 ip,
                 Client {
                     mac,
                     name,
                     expiry,
-                    rate: self.policies.get(&mac).copied().unwrap_or(0),
+                    rate: self
+                        .policies
+                        .get(&mac)
+                        .copied()
+                        .unwrap_or(if self.approval { -1 } else { 0 }),
+                    limits,
+                    scheduled: limits.available(utc_hour()),
+                    buckets: Default::default(),
+                    used: self.previous_usage.remove(&mac).unwrap_or_default(),
                     credit: 0.,
                     last: now,
                     window_rx: 0,
@@ -514,18 +694,30 @@ impl Gateway {
         self.windows_dhcp = true;
     }
     pub fn forward_gateway_dns(&mut self) {
-        self.forward_dns = self.windows_dhcp;
+        self.forward_dns = true;
+    }
+    pub fn offline(&self) -> bool {
+        self.wan.ip.is_unspecified()
+    }
+    pub fn set_uplink(&mut self, wan: Uplink) {
+        if self.wan.index == wan.index && self.wan.ip == wan.ip {
+            return;
+        }
+        self.wan = wan;
+        self.udp.clear();
+        for (_, stream) in self.tcp.drain() {
+            self.set.remove(stream.handle);
+        }
     }
     pub fn update_endpoints(&mut self, ips: Vec<Ip>) -> Vec<Ip> {
+        let now = Instant::now();
         let mut missing = Vec::new();
         for &ip in &ips {
-            if ip.octets()[..3] != self.gateway.octets()[..3]
-                || matches!(ip.octets()[3], 0 | 1 | 255)
-            {
+            if !self.is_client_ip(ip) {
                 continue;
             }
             if let Some(c) = self.clients.get_mut(&ip) {
-                c.expiry = Instant::now() + Duration::from_secs(10);
+                c.expiry = now + Duration::from_secs(10);
             } else if !self.endpoints.contains(&ip) {
                 missing.push(ip);
             }
@@ -545,8 +737,7 @@ impl Gateway {
             || mac[0] & 1 != 0
             || mac == [0; 6]
             || mac == self.mac
-            || ip.octets()[..3] != self.gateway.octets()[..3]
-            || matches!(ip.octets()[3], 0 | 1 | 255)
+            || !self.is_client_ip(ip)
         {
             return;
         }
@@ -573,7 +764,7 @@ impl Gateway {
             let ip = Ip::new(r[16], r[17], r[18], r[19]);
             self.neighbor_requests.push((mac, ip));
             let now = Instant::now();
-            let expiry = now + Duration::from_secs((self.pool.hours * 3600) as u64);
+            let expiry = now + Duration::from_secs(u64::from(self.pool.hours) * 3600);
             let name = self.leases.hostname(mac).unwrap_or_default().to_string();
             self.register(mac, ip, name, now, expiry);
         }
@@ -601,7 +792,9 @@ impl Gateway {
             .map(|(ip, _)| *ip)
         {
             self.clear(ip);
-            self.clients.remove(&ip);
+            if let Some(old) = self.clients.remove(&ip) {
+                self.previous_usage.insert(mac, old.used);
+            }
         }
     }
     pub fn input(&mut self, b: &[u8]) {
@@ -626,8 +819,7 @@ impl Gateway {
                 // An ARP request can precede the WinRT endpoint notification.
                 // Ask Windows to verify the sender on this interface first.
                 if self.windows_dhcp
-                    && sender.octets()[..3] == self.gateway.octets()[..3]
-                    && !matches!(sender.octets()[3], 0 | 1 | 255)
+                    && self.is_client_ip(sender)
                     && !self.clients.contains_key(&sender)
                     && self
                         .pending_neighbor
@@ -637,14 +829,21 @@ impl Gateway {
                     self.pending_neighbor.insert(sender, now);
                     self.neighbor_requests.push((mac, sender));
                 }
-                let mut a = vec![0, 1, 8, 0, 6, 4, 0, 2];
-                a.extend(self.mac);
-                a.extend(self.gateway.octets());
-                a.extend(&b[22..32]);
-                self.stats.arp += 1;
+                let mut frame = self
+                    .link
+                    .pool
+                    .pop()
+                    .unwrap_or_else(|| Vec::with_capacity(ETH_HDR + 46));
+                frame.clear();
                 // Pad short Ethernet frames to the minimum size without the FCS.
-                a.resize(46, 0);
-                self.frames.push(ethernet(mac, self.mac, 0x806, &a));
+                frame.resize(ETH_HDR + 46, 0);
+                fill_ethernet(&mut frame, mac, self.mac, 0x0806);
+                frame[ETH_HDR..ETH_HDR + 8].copy_from_slice(&[0, 1, 8, 0, 6, 4, 0, 2]);
+                frame[ETH_HDR + 8..ETH_HDR + 14].copy_from_slice(&self.mac);
+                frame[ETH_HDR + 14..ETH_HDR + 18].copy_from_slice(&self.gateway.octets());
+                frame[ETH_HDR + 18..ETH_HDR + 28].copy_from_slice(&b[22..32]);
+                self.stats.arp += 1;
+                self.frames.push(frame);
             }
             return;
         }
@@ -688,13 +887,16 @@ impl Gateway {
         if c.mac != mac
             || c.expiry <= now
             || b[..6] != self.mac
-            || !c.allow_at(b.len(), now)
             || ip.hop_limit() == 0
+            || c.rate < 0
         {
             return;
         }
-        c.window_rx += b.len() as u64;
         if dst == self.gateway && ip.next_header() == IpProtocol::Icmp && data.first() == Some(&8) {
+            if !c.admit(b.len(), now, 0) {
+                return;
+            }
+            c.window_rx += b.len() as u64;
             self.stats.gateway_pings += 1;
             let ip_len = ip.total_len() as usize;
             self.link.input.clear();
@@ -707,7 +909,8 @@ impl Gateway {
             && dst == self.gateway
             && matches!(ip.next_header(), IpProtocol::Tcp | IpProtocol::Udp)
             && data.get(2..4) == Some(&[0, 53]);
-        if ip.hop_limit() < 2
+        if self.wan.ip.is_unspecified()
+            || ip.hop_limit() < 2
             || (dst.octets()[..3] == self.gateway.octets()[..3] && !relay_dns)
             || dst.is_multicast()
             || dst.is_broadcast()
@@ -718,6 +921,10 @@ impl Gateway {
         {
             return;
         }
+        if !c.admit(b.len(), now, 0) {
+            return;
+        }
+        c.window_rx += b.len() as u64;
         let upstream = |dest: Addr| {
             if relay_dns {
                 Addr::new(self.pool.dns, 53)
@@ -732,19 +939,22 @@ impl Gateway {
         };
         if let Some(u) = udp {
             let k = flow(Protocol::Udp, u.src_port(), u.dst_port());
-            if !self.udp.contains_key(&k) && self.udp.len() < 1024 {
+            if let Some((s, t)) = self.udp.get_mut(&k) {
+                if s.send(u.payload()).is_ok() {
+                    self.stats.udp_sent += 1;
+                    *t = now;
+                }
+            } else if self.udp.len() < 1024 {
                 let Ok(s) = self.wan.socket(Type::DGRAM) else {
                     return;
                 };
                 if s.connect(&upstream(k.destination).into()).is_err() {
                     return;
                 }
-                self.udp.insert(k, (s.into(), now));
-            }
-            if let Some((s, t)) = self.udp.get_mut(&k) {
-                if s.send(u.payload()).is_ok() {
+                let sock: UdpSocket = s.into();
+                if sock.send(u.payload()).is_ok() {
                     self.stats.udp_sent += 1;
-                    *t = now;
+                    self.udp.insert(k, (sock, now));
                 }
             }
         } else if ip.next_header() == IpProtocol::Tcp {
@@ -833,7 +1043,21 @@ impl Gateway {
         let now = Instant::now();
         if now >= self.next_expiry_check {
             self.next_expiry_check = now + Duration::from_secs(1);
-            for c in self.clients.values_mut() {
+            self.pending_neighbor
+                .retain(|_, t| now.saturating_duration_since(*t) <= Duration::from_secs(5));
+            let mut expired = Vec::new();
+            let hour = utc_hour();
+            let mut paused = Vec::new();
+            self.clients.retain(|ip, c| {
+                c.scheduled = c.limits.available(hour);
+                if c.paused() {
+                    paused.push(*ip);
+                }
+                if c.expiry <= now {
+                    self.previous_usage.insert(c.mac, c.used);
+                    expired.push(*ip);
+                    return false;
+                }
                 let elapsed = now
                     .saturating_duration_since(c.rate_at)
                     .as_secs_f64()
@@ -843,25 +1067,91 @@ impl Gateway {
                 c.window_rx = 0;
                 c.window_tx = 0;
                 c.rate_at = now;
+                true
+            });
+            for ip in paused {
+                self.clear(ip);
             }
-            while let Some(mac) = self
-                .clients
-                .values()
-                .find(|c| c.expiry <= now)
-                .map(|c| c.mac)
-            {
-                self.remove(mac)
+            if !expired.is_empty() {
+                self.udp.retain(|k, _| !expired.contains(k.source.ip()));
+                self.tcp.retain(|k, v| {
+                    if expired.contains(k.source.ip()) {
+                        self.set.remove(v.handle);
+                        false
+                    } else {
+                        true
+                    }
+                });
+                let pool = &mut self.link.pool;
+                self.frames.retain_mut(|b| {
+                    let drop_frame = b.len() >= 34
+                        && b[12..14] == [8, 0]
+                        && expired.iter().any(|ip| b[30..34] == ip.octets());
+                    if drop_frame && pool.len() < MAX_POOL {
+                        pool.push(std::mem::take(b));
+                    }
+                    !drop_frame
+                });
             }
         }
+        #[cfg(windows)]
+        let batch_poll = {
+            use std::os::windows::io::AsRawSocket;
+            use windows_sys::Win32::Networking::WinSock::{
+                POLLWRNORM, SOCKET, SOCKET_ERROR, WSAPOLLFD, WSAPoll,
+            };
+            self.poll_fds.clear();
+            for v in self.tcp.values() {
+                if !v.connected {
+                    self.poll_fds.push(WSAPOLLFD {
+                        fd: v.wan.as_raw_socket() as SOCKET,
+                        events: POLLWRNORM,
+                        revents: 0,
+                    });
+                }
+            }
+            if self.poll_fds.is_empty() {
+                Some(0)
+            } else {
+                let rc =
+                    unsafe { WSAPoll(self.poll_fds.as_mut_ptr(), self.poll_fds.len() as u32, 0) };
+                if rc == SOCKET_ERROR { None } else { Some(rc) }
+            }
+        };
+        #[cfg(windows)]
+        let mut poll_idx = 0usize;
         self.tcp.retain(|_, v| {
+            #[cfg(windows)]
+            let revents = if !v.connected {
+                match batch_poll {
+                    Some(0) => Some(0),
+                    Some(_) => {
+                        let rv = self.poll_fds[poll_idx].revents;
+                        poll_idx += 1;
+                        Some(rv)
+                    }
+                    None => None,
+                }
+            } else {
+                None
+            };
             let s = self.set.get_mut::<tcp::Socket>(v.handle);
             if !s.is_open() || s.is_listening() {
                 self.set.remove(v.handle);
                 return false;
             }
-            if v.pump(s, &mut self.stats).is_err() {
+            if v.pump(
+                s,
+                &mut self.stats,
+                #[cfg(windows)]
+                revents,
+            )
+            .is_err()
+            {
                 self.stats.tcp_errors += 1;
-                s.abort()
+                s.abort();
+                self.set.remove(v.handle);
+                return false;
             }
             true
         });
@@ -869,18 +1159,29 @@ impl Gateway {
         // Drain the ready window without waiting for another ACK or timer tick.
         let time = Tick::from_millis(now.saturating_duration_since(self.start).as_millis() as i64);
         let budget = MAX_FRAMES_PER_TICK.saturating_sub(self.frames.len());
-        let tcp_budget = if self.udp.is_empty() {
-            budget
-        } else {
+        let udp_active = self
+            .last_udp_reply
+            .is_some_and(|t| now.saturating_duration_since(t) < Duration::from_secs(1));
+        let reserve_udp = !self.udp.is_empty() && (udp_active || self.tcp_streak >= 3);
+        let tcp_budget = if reserve_udp {
             budget.saturating_sub(4)
+        } else {
+            budget
         };
-        self.link.tx_limit = Some(tcp_budget);
-        while self.link.output.len() < tcp_budget {
-            let before = self.link.output.len();
-            self.iface.poll_egress(time, &mut self.link, &mut self.set);
-            if self.link.output.len() == before {
-                break;
+        if !self.tcp.is_empty() {
+            self.link.tx_limit = Some(tcp_budget);
+            while self.link.output.len() < tcp_budget {
+                let before = self.link.output.len();
+                self.iface.poll_egress(time, &mut self.link, &mut self.set);
+                if self.link.output.len() == before {
+                    break;
+                }
             }
+        }
+        if budget > 0 && self.link.output.len() >= budget && !reserve_udp {
+            self.tcp_streak = self.tcp_streak.saturating_add(1);
+        } else {
+            self.tcp_streak = 0;
         }
         if !self.udp.is_empty() {
             let mut buf = [0; 1473];
@@ -890,6 +1191,7 @@ impl Gateway {
                     if n <= 1472 {
                         self.stats.udp_replies += 1;
                         *t = now;
+                        self.last_udp_reply = Some(now);
                         self.link.output.push(datagram_frame(
                             k.destination,
                             k.source,
@@ -904,7 +1206,7 @@ impl Gateway {
         for mut frame in self.link.output.drain(..) {
             let dst = Ipv4Packet::new_unchecked(&frame[ETH_HDR..]).dst_addr();
             if let Some(c) = self.clients.get_mut(&dst)
-                && c.allow_at(frame.len(), now)
+                && c.admit(frame.len(), now, 1)
             {
                 c.window_tx += frame.len() as u64;
                 fill_ethernet(&mut frame, c.mac, self.mac, 0x0800);
@@ -1036,6 +1338,37 @@ mod tests {
         assert!(g.policy(PHONE, IP, -1));
         g.observe_neighbor(PHONE, IP);
         assert_eq!(g.clients().next(), Some((PHONE, IP, -1)));
+        assert!(!g.policy(PHONE, IP, 5));
+        assert!(g.policy(PHONE, IP, 0));
+        let limits = Limits {
+            quota_mb: 1,
+            up: 1,
+            ..Default::default()
+        };
+        assert!(g.restore(PHONE, 0, limits));
+        let c = g.clients.get_mut(&IP).unwrap();
+        let now = Instant::now();
+        assert!(c.admit(12000, now, 0));
+        assert!(!c.admit(12000, now, 0));
+        assert!(c.admit(988000, now, 1));
+        assert!(!c.admit(1, now, 1));
+        g.remove(PHONE);
+        g.observe_neighbor(PHONE, IP);
+        assert!(g.usage(IP).unwrap().2);
+        g.require_approval(true);
+        g.remove(PHONE);
+        g.observe_neighbor([2, 3, 4, 5, 6, 7], IP);
+        assert_eq!(g.clients().next().unwrap().2, -1);
+    }
+    #[test]
+    fn overnight_access() {
+        let l = Limits {
+            from_utc: 22,
+            until_utc: 6,
+            ..Default::default()
+        };
+        assert!(l.available(22) && l.available(5));
+        assert!(!l.available(21) && !l.available(6));
     }
     #[test]
     fn leases_and_router_option_use_existing_direct_subnet() {
@@ -1101,6 +1434,23 @@ mod tests {
         assert!(g.take_neighbor_requests().is_empty());
     }
     #[test]
+    fn clear_preserves_arp_frames_and_recycles_ipv4_frames() {
+        let mut g = router();
+        let mut arp = vec![0u8; ETH_HDR + 46];
+        fill_ethernet(&mut arp, PHONE, AP, 0x0806);
+        arp[30..34].copy_from_slice(&IP.octets());
+        let mut ipv4 = vec![0u8; ETH_HDR + 40];
+        fill_ethernet(&mut ipv4, PHONE, AP, 0x0800);
+        ipv4[30..34].copy_from_slice(&IP.octets());
+        g.frames.push(arp);
+        g.frames.push(ipv4);
+        let pool_before = g.link.pool.len();
+        g.clear(IP);
+        assert_eq!(g.frames.len(), 1);
+        assert_eq!(&g.frames[0][12..14], &[0x08, 0x06]);
+        assert_eq!(g.link.pool.len(), pool_before + 1);
+    }
+    #[test]
     fn gateway_echo() {
         let mut g = router();
         assert_eq!(g.stats.acks, 1);
@@ -1156,6 +1506,111 @@ mod tests {
         assert_eq!(reply[22..28], AP);
         assert_eq!(reply[28..32], GW.octets());
         assert_eq!(reply[32..38], PHONE);
+    }
+    #[test]
+    fn lost_uplink_never_binds_the_default_route() {
+        let wan = Uplink {
+            ip: Ip::UNSPECIFIED,
+            index: 0,
+        };
+        for kind in [Type::DGRAM, Type::STREAM] {
+            assert_eq!(
+                wan.socket(kind).unwrap_err().kind(),
+                io::ErrorKind::NotConnected
+            );
+        }
+    }
+    #[test]
+    fn set_uplink_resets_flows_without_dropping_clients() {
+        let mut g = router();
+        let udp = UdpSocket::bind((Ip::LOCALHOST, 0)).unwrap();
+        let udp_port = udp.local_addr().unwrap().port();
+        g.input(&ethernet(
+            AP,
+            PHONE,
+            0x800,
+            &datagram(
+                Addr::new(IP, 12345),
+                Addr::new(Ip::LOCALHOST, udp_port),
+                b"hi",
+            ),
+        ));
+        assert_eq!(g.udp.len(), 1);
+        let listener = std::net::TcpListener::bind((Ip::LOCALHOST, 0)).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let tcp_port = listener.local_addr().unwrap().port();
+        let (mut iface, mut link) = stack(IP, GW);
+        let mut set = SocketSet::new(vec![]);
+        let mut s = endpoint();
+        s.connect(iface.context(), (Ip::LOCALHOST, tcp_port), 23456)
+            .unwrap();
+        set.add(s);
+        iface.poll(Tick::ZERO, &mut link, &mut set);
+        for mut p in link.output.drain(..) {
+            fill_ethernet(&mut p, AP, PHONE, 0x0800);
+            g.input(&p);
+        }
+        assert_eq!(g.tcp.len(), 1);
+        let new_wan = Uplink {
+            ip: Ip::new(172, 16, 0, 2),
+            index: 42,
+        };
+        g.set_uplink(new_wan);
+        assert!(g.tcp.is_empty());
+        g.set_uplink(Uplink {
+            ip: Ip::UNSPECIFIED,
+            index: 0,
+        });
+        assert!(g.offline());
+        assert_eq!(g.clients().count(), 1);
+        g.set_uplink(new_wan);
+        assert!(!g.offline());
+        assert_eq!(g.wan.ip, new_wan.ip);
+        assert_eq!(g.wan.index, new_wan.index);
+        assert!(g.udp.is_empty());
+        assert_eq!(g.clients().count(), 1);
+        assert!(
+            g.tcp
+                .values()
+                .all(|st| !g.set.get::<tcp::Socket>(st.handle).is_active())
+        );
+    }
+    #[test]
+    fn custom_dhcp_relays_gateway_dns_when_enabled() {
+        let mut g = router();
+        assert!(!g.windows_dhcp);
+        g.pool.dns = Ip::LOCALHOST;
+        let dns = UdpSocket::bind((Ip::LOCALHOST, 53)).unwrap();
+        dns.set_read_timeout(Some(Duration::from_millis(500)))
+            .unwrap();
+        let req = ethernet(
+            AP,
+            PHONE,
+            0x800,
+            &datagram(Addr::new(IP, 54321), Addr::new(GW, 53), b"dnsq"),
+        );
+        g.input(&req);
+        assert_eq!(g.stats.udp_sent, 0);
+        g.forward_gateway_dns();
+        assert!(g.forward_dns);
+        g.input(&req);
+        assert_eq!(g.stats.udp_sent, 1);
+        let mut buf = [0; 16];
+        let (n, peer) = dns.recv_from(&mut buf).unwrap();
+        assert_eq!(&buf[..n], b"dnsq");
+        dns.send_to(b"dnsr", peer).unwrap();
+        for _ in 0..100 {
+            if let Some(p) = g.tick().pop() {
+                assert_eq!(p[26..30], GW.octets());
+                assert_eq!(p[30..34], IP.octets());
+                assert_eq!(u16::from_be_bytes([p[34], p[35]]), 53);
+                assert_eq!(u16::from_be_bytes([p[36], p[37]]), 54321);
+                assert_eq!(&p[42..], b"dnsr");
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        panic!("no relayed DNS response");
     }
     #[test]
     fn live_udp_and_block() {

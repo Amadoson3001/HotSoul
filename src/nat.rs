@@ -55,6 +55,7 @@ impl Nat {
         {
             return None;
         }
+        let now = Instant::now();
         Some(Self {
             address,
             first,
@@ -62,7 +63,7 @@ impl Nat {
             cursor: first,
             outgoing: HashMap::new(),
             incoming: HashMap::new(),
-            next_cleanup: Instant::now(),
+            next_cleanup: now + Duration::from_secs(1),
         })
     }
 

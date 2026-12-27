@@ -8,17 +8,20 @@ Use a Windows checkout with stable Rust, Cargo, rustfmt and the matching linker.
 
 ```powershell
 cargo fmt --all --check
+cargo clippy --locked --all-targets -- -D warnings
 cargo test --release --locked
 .\scripts\test-radio.ps1
 .\build.ps1
-.\dist\HotSoul.exe --core-check
-.\dist\HotSoul.exe --check
-.\dist\HotSoul.exe --check --tray-check
+.\scripts\test-desktop.ps1
 ```
 
-The standard suite uses simulated Ethernet frames and real local TCP and UDP sockets. The radio script models the adapter in memory. The UI checks use sample data. The [Windows workflow](.github/workflows/windows.yml) builds and tests without a physical hotspot.
+The desktop script checks the executable at 100%, 125% and 150% display scales and prints the location of its isolated sample screenshots. Use `-SkipTray` when Explorer is unavailable, or `-CoreOnly` on a headless build machine.
+
+The standard suite uses simulated Ethernet frames and real local TCP and UDP sockets. The radio script models the adapter in memory. The UI checks use sample data. The [desktop workflow](.github/workflows/windows.yml) builds and tests without a physical hotspot.
 
 The build replaces `dist\HotSoul.exe`. Exit the tray app before building. The optional `scripts\measure.ps1` measures launch time, memory and CPU. It does not measure phone throughput.
+
+On Linux and macOS, use `cargo build --locked`, `cargo test --locked` and `./target/debug/HotSoul --portable --check`. The portable check uses sample credentials and never starts a network. Non-Windows diagnostics go under `$XDG_STATE_HOME/HotSoul/Diagnostics`, defaulting to `~/.local/state/HotSoul/Diagnostics`.
 
 ## Find the right code
 
@@ -26,6 +29,7 @@ The build replaces `dist\HotSoul.exe`. Exit the tray app before building. The op
 | --- | --- |
 | [src/main.rs](src/main.rs) | Application entry point, dashboard binding and UI checks |
 | [src/ui](src/ui/) | Slint dashboard and SVG icons |
+| [src/portable.rs](src/portable.rs), [src/linux.rs](src/linux.rs) | Portable QR view and Linux NetworkManager lifecycle |
 | [src/platform](src/platform/) | Windows adapters, tethering, Npcap, sharing lifecycle and tray |
 | [src/gateway.rs](src/gateway.rs) | Ethernet frames, TCP and UDP forwarding, client policy |
 | [src/lease.rs](src/lease.rs) | DHCP pool validation and lease allocation |

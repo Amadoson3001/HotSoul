@@ -6,7 +6,7 @@ use std::{
     ptr::{null, null_mut},
 };
 use windows_sys::Win32::{
-    Foundation::HANDLE,
+    Foundation::{ERROR_INSUFFICIENT_BUFFER, HANDLE},
     NetworkManagement::{IpHelper::*, QoS::*, WindowsFilteringPlatform::*},
     Networking::WinSock::{AF_INET, FLOWSPEC},
 };
@@ -98,6 +98,96 @@ impl Drop for Rule {
         }
     }
 }
+
+/// Dynamic WFP filter that mutes outbound Windows DHCP replies (UDP 67 -> 68)
+/// strictly on the active Wi-Fi Direct virtual adapter. Leaving SharedAccess
+/// running lets it record client DHCPREQUEST leases for WlanSvc while phones
+/// only receive HotSoul's custom DHCP offers and acknowledgments via Npcap.
+pub struct DhcpMute {
+    engine: HANDLE,
+}
+impl Drop for DhcpMute {
+    fn drop(&mut self) {
+        unsafe {
+            if !self.engine.is_null() {
+                FwpmEngineClose0(self.engine);
+            }
+        }
+    }
+}
+impl DhcpMute {
+    pub fn install(index: u32) -> Result<Self> {
+        let mut luid = Default::default();
+        let session = FWPM_SESSION0 {
+            flags: FWPM_SESSION_FLAG_DYNAMIC,
+            ..Default::default()
+        };
+        let mut title: Vec<u16> = "HotSoul custom DHCP mute\0".encode_utf16().collect();
+        unsafe {
+            check(ConvertInterfaceIndexToLuid(index, &mut luid))?;
+            let mut engine = null_mut();
+            check(FwpmEngineOpen0(null(), 10, null(), &session, &mut engine))?;
+            let guard = Self { engine };
+            let mut luid_value = luid.Value;
+            let mut conditions = [
+                FWPM_FILTER_CONDITION0 {
+                    fieldKey: FWPM_CONDITION_IP_LOCAL_INTERFACE,
+                    matchType: FWP_MATCH_EQUAL,
+                    conditionValue: FWP_CONDITION_VALUE0 {
+                        r#type: FWP_UINT64,
+                        Anonymous: FWP_CONDITION_VALUE0_0 {
+                            uint64: &mut luid_value,
+                        },
+                    },
+                },
+                FWPM_FILTER_CONDITION0 {
+                    fieldKey: FWPM_CONDITION_IP_PROTOCOL,
+                    matchType: FWP_MATCH_EQUAL,
+                    conditionValue: FWP_CONDITION_VALUE0 {
+                        r#type: FWP_UINT8,
+                        Anonymous: FWP_CONDITION_VALUE0_0 { uint8: 17 },
+                    },
+                },
+                FWPM_FILTER_CONDITION0 {
+                    fieldKey: FWPM_CONDITION_IP_LOCAL_PORT,
+                    matchType: FWP_MATCH_EQUAL,
+                    conditionValue: FWP_CONDITION_VALUE0 {
+                        r#type: FWP_UINT16,
+                        Anonymous: FWP_CONDITION_VALUE0_0 { uint16: 67 },
+                    },
+                },
+                FWPM_FILTER_CONDITION0 {
+                    fieldKey: FWPM_CONDITION_IP_REMOTE_PORT,
+                    matchType: FWP_MATCH_EQUAL,
+                    conditionValue: FWP_CONDITION_VALUE0 {
+                        r#type: FWP_UINT16,
+                        Anonymous: FWP_CONDITION_VALUE0_0 { uint16: 68 },
+                    },
+                },
+            ];
+            let mut filter = FWPM_FILTER0 {
+                layerKey: FWPM_LAYER_OUTBOUND_TRANSPORT_V4,
+                subLayerKey: FWPM_SUBLAYER_UNIVERSAL,
+                numFilterConditions: conditions.len() as u32,
+                filterCondition: conditions.as_mut_ptr(),
+                weight: FWP_VALUE0 {
+                    r#type: FWP_UINT8,
+                    Anonymous: FWP_VALUE0_0 { uint8: 15 },
+                },
+                ..Default::default()
+            };
+            filter.displayData.name = title.as_mut_ptr();
+            filter.action.r#type = FWP_ACTION_BLOCK;
+            check(FwpmFilterAdd0(
+                guard.engine,
+                &filter,
+                null_mut(),
+                null_mut(),
+            ))?;
+            Ok(guard)
+        }
+    }
+}
 unsafe extern "system" fn notify(
     _: HANDLE,
     _: HANDLE,
@@ -107,6 +197,17 @@ unsafe extern "system" fn notify(
     _: *const std::ffi::c_void,
 ) {
 }
+fn contains_ascii_icase_utf16(haystack: &[u16], needle_lower: &[u8]) -> bool {
+    if needle_lower.is_empty() || haystack.len() < needle_lower.len() {
+        return false;
+    }
+    haystack.windows(needle_lower.len()).any(|w| {
+        w.iter()
+            .zip(needle_lower)
+            .all(|(&ch, &nb)| ch <= 0x7f && (ch as u8).to_ascii_lowercase() == nb)
+    })
+}
+
 fn flow_rate(mbps: i32) -> Result<u32> {
     if !(1..=1000).contains(&mbps) {
         return Err("Choose 1–1000 Mbps.".into());
@@ -182,30 +283,44 @@ impl Rule {
             check(ConvertInterfaceIndexToLuid(index, &mut luid))?;
             check(ConvertInterfaceLuidToGuid(&luid, &mut guid))?;
             let id = format!(
-                "{:08x}-{:04x}-{:04x}-{:02x}{:02x}-{}",
+                "{:08x}-{:04x}-{:04x}-{:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
                 guid.data1,
                 guid.data2,
                 guid.data3,
                 guid.data4[0],
                 guid.data4[1],
-                guid.data4[2..]
-                    .iter()
-                    .map(|b| format!("{b:02x}"))
-                    .collect::<String>()
+                guid.data4[2],
+                guid.data4[3],
+                guid.data4[4],
+                guid.data4[5],
+                guid.data4[6],
+                guid.data4[7],
             );
+            let id_bytes = id.as_bytes();
             check(TcRegisterClient(
                 CURRENT_TCI_VERSION,
                 null_mut(),
                 &callbacks,
                 &mut self.client,
             ))?;
-            let mut data = vec![0u64; 32768];
-            let mut len = (data.len() * 8) as u32;
-            check(TcEnumerateInterfaces(
-                self.client,
-                &mut len,
-                data.as_mut_ptr().cast(),
-            ))?;
+            let mut data = vec![0u64; 2048];
+            let mut len;
+            loop {
+                len = (data.len() * 8) as u32;
+                let code = TcEnumerateInterfaces(self.client, &mut len, data.as_mut_ptr().cast());
+                if code == ERROR_INSUFFICIENT_BUFFER && len as usize > data.len() * 8 {
+                    let needed = (len as usize).div_ceil(8) + 64;
+                    if needed > 1 << 20 {
+                        return Err("QoS interface buffer too large.".into());
+                    }
+                    data.resize(needed, 0);
+                    continue;
+                }
+                check(code)?;
+                break;
+            }
+            let buf_start = data.as_ptr().cast::<u8>() as usize;
+            let buf_end = buf_start + (len as usize).min(data.len() * 8);
             let mut cursor = 0;
             while cursor + size_of::<TC_IFC_DESCRIPTOR>() <= len as usize {
                 let desc = data
@@ -214,7 +329,10 @@ impl Rule {
                     .add(cursor)
                     .cast::<TC_IFC_DESCRIPTOR>()
                     .read_unaligned();
-                if desc.Length == 0 {
+                let step = desc.Length as usize;
+                if step < size_of::<TC_IFC_DESCRIPTOR>()
+                    || cursor.saturating_add(step) > len as usize
+                {
                     break;
                 }
                 let matches = [desc.pInterfaceName, desc.pInterfaceID]
@@ -223,13 +341,17 @@ impl Rule {
                         if s.is_null() {
                             return false;
                         }
+                        let addr = s as usize;
+                        let max_u16 = if addr >= buf_start && addr < buf_end {
+                            ((buf_end - addr) / 2).min(1024)
+                        } else {
+                            1024
+                        };
                         let mut n = 0;
-                        while n < 1024 && *s.add(n) != 0 {
-                            n += 1
+                        while n < max_u16 && *s.add(n) != 0 {
+                            n += 1;
                         }
-                        String::from_utf16_lossy(std::slice::from_raw_parts(s, n))
-                            .to_lowercase()
-                            .contains(&id)
+                        contains_ascii_icase_utf16(std::slice::from_raw_parts(s, n), id_bytes)
                     });
                 if matches && !desc.pInterfaceName.is_null() {
                     check(TcOpenInterfaceW(
@@ -240,7 +362,7 @@ impl Rule {
                     ))?;
                     break;
                 }
-                cursor += desc.Length as usize;
+                cursor += step;
             }
             if self.interface.is_null() {
                 return Err("QoS unavailable on this adapter.".into());
@@ -310,4 +432,25 @@ fn limits() {
     assert_eq!(flow_rate(8).unwrap(), 1_000_000);
     assert!(flow_rate(0).is_err());
     assert!(flow_rate(1001).is_err());
+}
+
+#[test]
+fn ascii_icase_utf16_match() {
+    let hay: Vec<u16> = "\\DEVICE\\{CC2E8987-EC51}".encode_utf16().collect();
+    assert!(contains_ascii_icase_utf16(&hay, b"{cc2e8987-ec51}"));
+    assert!(!contains_ascii_icase_utf16(&hay, b"{deadbeef}"));
+}
+
+#[test]
+fn mac_parsing() {
+    assert_eq!(
+        parse_mac("aa:bb:cc:dd:ee:ff"),
+        Some([0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff])
+    );
+    assert_eq!(
+        parse_mac("AA-BB-CC-DD-EE-FF"),
+        Some([0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff])
+    );
+    assert!(parse_mac("aa:bb:cc").is_none());
+    assert!(parse_mac("gg:bb:cc:dd:ee:ff").is_none());
 }

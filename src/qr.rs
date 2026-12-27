@@ -134,8 +134,10 @@ fn gf_mul(mut a: u8, mut b: u8) -> u8 {
     p
 }
 
-fn rs_generator(degree: usize) -> Vec<u8> {
-    let mut g = vec![0u8; degree];
+const MAX_EC_DEGREE: usize = 30;
+
+fn rs_generator(degree: usize) -> [u8; MAX_EC_DEGREE] {
+    let mut g = [0u8; MAX_EC_DEGREE];
     g[degree - 1] = 1;
     let mut root = 1u8;
     for _ in 0..degree {
@@ -150,14 +152,15 @@ fn rs_generator(degree: usize) -> Vec<u8> {
     g
 }
 
-fn rs_remainder(data: &[u8], degree: usize) -> Vec<u8> {
-    let poly = rs_generator(degree);
-    let mut rem = vec![0u8; degree];
+fn rs_remainder(data: &[u8], poly: &[u8]) -> [u8; MAX_EC_DEGREE] {
+    let degree = poly.len();
+    let mut rem = [0u8; MAX_EC_DEGREE];
+    let rem_slice = &mut rem[..degree];
     for &b in data {
-        let factor = b ^ rem[0];
-        rem.rotate_left(1);
-        rem[degree - 1] = 0;
-        for (r, &g) in rem.iter_mut().zip(poly.iter()) {
+        let factor = b ^ rem_slice[0];
+        rem_slice.rotate_left(1);
+        rem_slice[degree - 1] = 0;
+        for (r, &g) in rem_slice.iter_mut().zip(poly.iter()) {
             *r ^= gf_mul(g, factor);
         }
     }
@@ -319,9 +322,9 @@ impl Matrix {
         }
     }
 
-    fn masked(&self, mask: u8) -> Matrix {
-        let mut out = self.clone();
+    fn apply_mask_into(&self, mask: u8, out: &mut [bool]) {
         let n = self.size;
+        out.copy_from_slice(&self.modules);
         for r in 0..n {
             for c in 0..n {
                 let idx = r * n + c;
@@ -339,27 +342,50 @@ impl Matrix {
                     _ => (((r + c) % 2) + ((r * c) % 3)) % 2 == 0,
                 };
                 if flip {
-                    out.modules[idx] = !out.modules[idx];
+                    out[idx] = !out[idx];
                 }
             }
         }
-        out.draw_format(mask);
-        out
+        Self::write_format_bits(n, mask, out);
     }
 
-    fn penalty(&self) -> u32 {
-        let n = self.size;
+    fn write_format_bits(n: usize, mask: u8, modules: &mut [bool]) {
+        let bits = format_bits(mask);
+        let bit = |i: usize| ((bits >> i) & 1) != 0;
+        // Copy 1 around top-left finder: MSB (14) at (8,0) .. LSB (0) at (0,8).
+        for i in 0..=5 {
+            modules[8 * n + i] = bit(14 - i);
+        }
+        modules[8 * n + 7] = bit(8);
+        modules[8 * n + 8] = bit(7);
+        modules[7 * n + 8] = bit(6);
+        for i in 0..=5 {
+            modules[(5 - i) * n + 8] = bit(5 - i);
+        }
+        // Copy 2: bottom-left vertical & top-right horizontal.
+        for i in 0..=6 {
+            modules[(n - 1 - i) * n + 8] = bit(14 - i);
+        }
+        for i in 0..=7 {
+            modules[8 * n + (n - 8 + i)] = bit(7 - i);
+        }
+        // Always-dark module.
+        modules[(n - 8) * n + 8] = true;
+    }
+
+    fn penalty_of(n: usize, modules: &[bool]) -> u32 {
+        let get = |r: usize, c: usize| modules[r * n + c];
         let mut score = 0u32;
         let mut dark_count = 0u32;
         // Rule 1: adjacent runs >= 5 in rows and columns.
         for r in 0..n {
             let mut run = 1u32;
-            let mut prev = self.get(r, 0);
+            let mut prev = get(r, 0);
             if prev {
                 dark_count += 1;
             }
             for c in 1..n {
-                let cur = self.get(r, c);
+                let cur = get(r, c);
                 if cur {
                     dark_count += 1;
                 }
@@ -379,9 +405,9 @@ impl Matrix {
         }
         for c in 0..n {
             let mut run = 1u32;
-            let mut prev = self.get(0, c);
+            let mut prev = get(0, c);
             for r in 1..n {
-                let cur = self.get(r, c);
+                let cur = get(r, c);
                 if cur == prev {
                     run += 1;
                 } else {
@@ -399,9 +425,8 @@ impl Matrix {
         // Rule 2: 2×2 blocks of the same color.
         for r in 0..n - 1 {
             for c in 0..n - 1 {
-                let v = self.get(r, c);
-                if v == self.get(r, c + 1) && v == self.get(r + 1, c) && v == self.get(r + 1, c + 1)
-                {
+                let v = get(r, c);
+                if v == get(r, c + 1) && v == get(r + 1, c) && v == get(r + 1, c + 1) {
                     score += 3;
                 }
             }
@@ -419,9 +444,12 @@ impl Matrix {
                     let mut ma = true;
                     let mut mb = true;
                     for k in 0..11 {
-                        let v = self.get(r, c + k);
+                        let v = get(r, c + k);
                         ma &= v == PAT_A[k];
                         mb &= v == PAT_B[k];
+                        if !ma && !mb {
+                            break;
+                        }
                     }
                     if ma || mb {
                         score += 40;
@@ -433,9 +461,12 @@ impl Matrix {
                     let mut ma = true;
                     let mut mb = true;
                     for k in 0..11 {
-                        let v = self.get(r + k, c);
+                        let v = get(r + k, c);
                         ma &= v == PAT_A[k];
                         mb &= v == PAT_B[k];
+                        if !ma && !mb {
+                            break;
+                        }
                     }
                     if ma || mb {
                         score += 40;
@@ -443,11 +474,9 @@ impl Matrix {
                 }
             }
         }
-        // Rule 4: balance of dark vs light modules.
+        // Rule 4: balance of dark vs light modules (exact integer math for ISO/IEC 18004).
         let total = (n * n) as u32;
-        let pct = dark_count * 100 / total;
-        let diff = pct.abs_diff(50);
-        score += (diff / 5) * 10;
+        score += (dark_count * 200).abs_diff(total * 100) / (total * 10) * 10;
         score
     }
 }
@@ -455,31 +484,28 @@ impl Matrix {
 pub fn encode(data: &[u8]) -> Option<Matrix> {
     let spec = VERSIONS.iter().find(|v| data.len() <= v.max_bytes)?;
     let total_data = spec.data_per_block * spec.blocks;
-    let mut bits = Vec::with_capacity(total_data * 8);
-    let push = |out: &mut Vec<bool>, val: u32, count: usize| {
-        for i in (0..count).rev() {
-            out.push(((val >> i) & 1) != 0);
-        }
-    };
-    // Byte mode indicator (0100) + 8-bit character count (V1–V9).
-    push(&mut bits, 0b0100, 4);
-    push(&mut bits, data.len() as u32, 8);
-    for &b in data {
-        push(&mut bits, b as u32, 8);
-    }
-    // Terminator (up to 4 zero bits) + byte alignment.
-    let term = (total_data * 8 - bits.len()).min(4);
-    push(&mut bits, 0, term);
-    while bits.len() % 8 != 0 {
-        bits.push(false);
-    }
+    // Byte mode indicator (0100) + 8-bit character count (V1–V9) + payload bytes.
+    // Use u32 because 12 buffered header bits + 8 payload bits = 20 bits before flushing.
     let mut codewords = Vec::with_capacity(total_data);
-    for chunk in bits.chunks(8) {
-        let mut byte = 0u8;
-        for &bit in chunk {
-            byte = (byte << 1) | bit as u8;
+    let mut acc: u32 = (0b0100u32 << 8) | data.len() as u32;
+    let mut acc_bits: usize = 12;
+    for &b in data {
+        acc = (acc << 8) | b as u32;
+        acc_bits += 8;
+        while acc_bits >= 8 {
+            acc_bits -= 8;
+            codewords.push((acc >> acc_bits) as u8);
+            acc &= (1u32 << acc_bits) - 1;
         }
-        codewords.push(byte);
+    }
+    while acc_bits >= 8 {
+        acc_bits -= 8;
+        codewords.push((acc >> acc_bits) as u8);
+        acc &= (1u32 << acc_bits) - 1;
+    }
+    // Terminator (up to 4 zero bits) flushes any remaining nibble into a full byte.
+    if acc_bits > 0 {
+        codewords.push((acc << (8 - acc_bits)) as u8);
     }
     let mut pad_toggle = false;
     while codewords.len() < total_data {
@@ -487,13 +513,15 @@ pub fn encode(data: &[u8]) -> Option<Matrix> {
         pad_toggle = !pad_toggle;
     }
 
+    let poly_buf = rs_generator(spec.ec_per_block);
+    let poly = &poly_buf[..spec.ec_per_block];
     let mut data_blocks = Vec::with_capacity(spec.blocks);
     let mut ec_blocks = Vec::with_capacity(spec.blocks);
     for i in 0..spec.blocks {
         let start = i * spec.data_per_block;
         let block = &codewords[start..start + spec.data_per_block];
         data_blocks.push(block);
-        ec_blocks.push(rs_remainder(block, spec.ec_per_block));
+        ec_blocks.push(rs_remainder(block, poly));
     }
     let mut interleaved = Vec::with_capacity(total_data + spec.ec_per_block * spec.blocks);
     for j in 0..spec.data_per_block {
@@ -526,16 +554,20 @@ pub fn encode(data: &[u8]) -> Option<Matrix> {
     base.draw_format(0);
     base.place_data(&interleaved);
 
-    let mut best: Option<(u32, Matrix)> = None;
+    let len = base.modules.len();
+    let mut candidate = vec![false; len];
+    let mut best_modules = vec![false; len];
+    let mut best_penalty = u32::MAX;
     for mask in 0..8u8 {
-        let candidate = base.masked(mask);
-        let penalty = candidate.penalty();
-        if best.as_ref().is_none_or(|(p, _)| penalty < *p) {
-            best = Some((penalty, candidate));
+        base.apply_mask_into(mask, &mut candidate);
+        let penalty = Matrix::penalty_of(spec.size, &candidate);
+        if penalty < best_penalty {
+            best_penalty = penalty;
+            std::mem::swap(&mut best_modules, &mut candidate);
         }
     }
-    let _ = spec.version;
-    best.map(|(_, m)| m)
+    base.modules = best_modules;
+    Some(base)
 }
 
 pub fn wifi_qr_image(ssid: &str, password: &str, target_px: u32) -> Image {
@@ -551,6 +583,8 @@ pub fn wifi_qr_image(ssid: &str, password: &str, target_px: u32) -> Image {
     let bytes = buf.make_mut_bytes();
     bytes.fill(255);
     let w = px_size as usize;
+    // Deep slate-black for crisp scan contrast on white.
+    const DARK: [u8; 4] = [18, 22, 28, 255];
     for r in 0..matrix.size {
         for c in 0..matrix.size {
             if !matrix.get(r, c) {
@@ -559,14 +593,9 @@ pub fn wifi_qr_image(ssid: &str, password: &str, target_px: u32) -> Image {
             let y0 = (r + quiet) * scale;
             let x0 = (c + quiet) * scale;
             for dy in 0..scale {
-                let row_off = (y0 + dy) * w;
-                for dx in 0..scale {
-                    let off = (row_off + x0 + dx) * 4;
-                    // Deep slate-black for crisp scan contrast on white.
-                    bytes[off] = 18;
-                    bytes[off + 1] = 22;
-                    bytes[off + 2] = 28;
-                    bytes[off + 3] = 255;
+                let start = ((y0 + dy) * w + x0) * 4;
+                for px in bytes[start..start + scale * 4].as_chunks_mut::<4>().0 {
+                    *px = DARK;
                 }
             }
         }
@@ -586,6 +615,13 @@ mod tests {
         );
         assert_eq!(format_bits(0), 0x77C4);
         assert_eq!(format_bits(7), 0x6976);
+        assert_eq!(version_bits(7), 0x07C94);
+    }
+
+    #[test]
+    fn empty_and_oversized_payloads() {
+        assert_eq!(encode(b"").unwrap().size, 21);
+        assert!(encode(&[b'x'; 231]).is_none());
     }
 
     #[test]

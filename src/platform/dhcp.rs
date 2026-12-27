@@ -1,10 +1,11 @@
 //! Session owner for the native router. Windows ICS is never activated here.
 use super::{
     adapter,
+    direct::format_mac,
     network::{Device, Result},
     port::Port,
 };
-use hotsoul_core::gateway::{GW, Gateway, Mac, Uplink};
+use hotsoul_core::gateway::{GW, Gateway, Limits, Uplink};
 pub use hotsoul_core::lease::Pool;
 use std::{
     net::Ipv4Addr,
@@ -16,17 +17,11 @@ use std::{
     time::{Duration, Instant},
 };
 use windows::core::GUID;
-fn label(mac: Mac) -> String {
-    format!(
-        "{:02X}:{:02X}:{:02X}:{:02X}:{:02X}:{:02X}",
-        mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]
-    )
-}
 use windows_sys::Win32::{
     Foundation::CloseHandle,
     NetworkManagement::IpHelper::*,
     Networking::WinSock::{AF_INET, IpDadStatePreferred, IpDadStateTentative, SOCKADDR_INET},
-    System::Threading::{CreateEventW, SetEvent},
+    System::Threading::{CreateEventW, SetEvent, WaitForSingleObject},
 };
 
 struct StopEvent(super::port::Handle);
@@ -42,6 +37,11 @@ impl StopEvent {
             SetEvent(self.0);
         }
     }
+    fn wait(&self, delay_ms: u32) {
+        unsafe {
+            WaitForSingleObject(self.0, delay_ms);
+        }
+    }
 }
 impl Drop for StopEvent {
     fn drop(&mut self) {
@@ -54,7 +54,7 @@ impl Drop for StopEvent {
 // Own just the extra address on the Wi-Fi Direct LUID. Never replace Windows addresses.
 struct LocalGateway(MIB_UNICASTIPADDRESS_ROW);
 impl LocalGateway {
-    fn attach(index: u32) -> Result<Self> {
+    fn attach(index: u32, gateway: Ipv4Addr) -> Result<Self> {
         let mut entry = MIB_UNICASTIPADDRESS_ROW::default();
         let mut ip_if = MIB_IPINTERFACE_ROW {
             Family: AF_INET,
@@ -76,7 +76,7 @@ impl LocalGateway {
                 }
             }
             entry.Address.Ipv4.sin_family = AF_INET;
-            entry.Address.Ipv4.sin_addr.S_un.S_addr = u32::from_ne_bytes(GW.octets());
+            entry.Address.Ipv4.sin_addr.S_un.S_addr = u32::from_ne_bytes(gateway.octets());
             entry.OnLinkPrefixLength = 24;
             // Allow Windows / WlanSvc to select 192.168.213.1 as the local endpoint IP
             // for Wi-Fi Direct; it has no default gateway so internet traffic won't use it.
@@ -123,21 +123,68 @@ impl Drop for LocalGateway {
         }
     }
 }
-fn validate(
-    wan: Uplink,
+fn eligible_uplink(
+    source: &adapter::Source,
+    ips: &[(u32, Ipv4Addr, u8)],
+    hotspot: u32,
+    expected: Option<GUID>,
+    vpn_only: bool,
+) -> bool {
+    source.index != hotspot
+        && expected.is_none_or(|id| source.id == id)
+        && (!vpn_only
+            || (expected.is_some()
+                && source.kind.is_vpn()
+                && !matches!(
+                    source.default_gateway.as_str(),
+                    "No default route" | "Unavailable" | ""
+                )))
+        && ips
+            .iter()
+            .any(|(i, a, _)| *i == source.index && *a == source.ipv4)
+}
+// A muted SharedAccess listener can disappear between the ownership check
+// and address selection. Reuse the sole AP gateway when that happens.
+fn select_gateway(
+    ips: &[(u32, Ipv4Addr, u8)],
+    index: u32,
+    listeners: &[Ipv4Addr],
+    windows_dhcp: bool,
+    muted: bool,
+) -> Result<Option<Ipv4Addr>> {
+    let mut candidates = ips.iter().filter_map(|&(idx, addr, prefix)| {
+        (idx == index && prefix == 24 && addr.is_private() && addr.octets()[3] == 1).then_some(addr)
+    });
+    if windows_dhcp || (muted && !listeners.is_empty()) {
+        return candidates
+            .find(|a| listeners.contains(a))
+            .map(Some)
+            .ok_or_else(|| "Windows DHCP listener changed.".into());
+    }
+    let first = candidates.next();
+    if candidates.next().is_some() {
+        return Err("Multiple hotspot gateways. Restart sharing.".into());
+    }
+    Ok(first)
+}
+fn validate_with_ips(
+    ips: &[(u32, Ipv4Addr, u8)],
+    wan: Option<Uplink>,
     index: u32,
     gateway: Ipv4Addr,
     attached: bool,
     windows_dhcp: bool,
+    dhcp_muted: bool,
 ) -> Result<()> {
-    let ips = adapter::addresses();
-    if !ips.iter().any(|&(i, a, _)| i == wan.index && a == wan.ip) {
+    if let Some(wan) = wan
+        && !ips.iter().any(|&(i, a, _)| i == wan.index && a == wan.ip)
+    {
         return Err("Selected adapter disconnected.".into());
     }
     if attached && !ips.contains(&(index, gateway, 24)) {
         return Err("Hotspot gateway lost.".into());
     }
-    for &(i, ip, prefix) in &ips {
+    for &(i, ip, prefix) in ips {
         if prefix == 0 || prefix > 32 {
             continue;
         }
@@ -156,6 +203,11 @@ fn validate(
         {
             return Err("Windows DHCP listener changed.".into());
         }
+    } else if dhcp_muted {
+        let ports = adapter::listeners(67)?;
+        if !ports.is_empty() && !super::shared_access::standalone(index)? {
+            return Err("Another DHCP server is active.".into());
+        }
     } else if adapter::listeners(67)?
         .iter()
         .any(|a| a.is_unspecified() || ips.iter().any(|(i, ip, _)| *i == index && ip == a))
@@ -164,7 +216,18 @@ fn validate(
     }
     Ok(())
 }
+pub struct ServerOptions {
+    pub index: u32,
+    pub id: GUID,
+    pub source: GUID,
+    pub pool: Pool,
+    pub resolved_source: Option<adapter::Source>,
+    pub windows_dhcp: bool,
+    pub dhcp_muted: bool,
+    pub auto_uplink: bool,
+}
 pub struct Server {
+    source_name: Arc<Mutex<String>>,
     status: std::sync::mpsc::Receiver<std::result::Result<(), String>>,
     _gateway: Option<LocalGateway>,
     pub gateway: Ipv4Addr,
@@ -188,6 +251,29 @@ impl Drop for Server {
         }
     }
 }
+
+// Keep blocking orthogonal to bandwidth and quota controls: a blocked device
+// must be explicitly unblocked (rate 0, no limits payload) before any new
+// limit can be applied, and unblocking retains previously saved limits.
+fn resolve_policy(
+    current: i32,
+    rate: i32,
+    limits: Option<Limits>,
+    saved: Limits,
+) -> std::result::Result<(i32, Limits), &'static str> {
+    if current < 0 && (rate > 0 || limits.is_some()) {
+        return Err("Unblock the device first.");
+    }
+    let mut caps = limits.unwrap_or(saved);
+    if limits.is_none() && current >= 0 && rate >= 0 {
+        caps.up = 0;
+        caps.down = 0;
+    }
+    if !caps.valid() || !(-1..=1000).contains(&rate) {
+        return Err("Invalid device limits.");
+    }
+    Ok((rate, caps))
+}
 impl Server {
     pub fn signal_stop(&self) {
         self.run.store(false, Ordering::Release);
@@ -195,50 +281,81 @@ impl Server {
             ev.signal();
         }
     }
-    pub fn start(
-        index: u32,
-        id: GUID,
-        source: GUID,
-        pool: Pool,
-        resolved_source: Option<adapter::Source>,
-        windows_dhcp: bool,
-    ) -> Result<(Self, String)> {
-        let src = resolved_source
-            .filter(|a| a.id == source && a.index != index)
-            .or_else(|| {
-                adapter::sources()
-                    .into_iter()
-                    .find(|a| a.id == source && a.index != index)
+    pub fn start(options: ServerOptions) -> Result<(Self, String)> {
+        let ServerOptions {
+            index,
+            id,
+            source,
+            pool,
+            resolved_source,
+            windows_dhcp,
+            dhcp_muted,
+            auto_uplink,
+        } = options;
+        let src = if auto_uplink {
+            resolved_source
+                .filter(|a| a.index != index)
+                .or_else(|| adapter::best_source(index))
+                .or_else(|| {
+                    adapter::sources()
+                        .into_iter()
+                        .find(|a| a.id == source && a.index != index)
+                })
+        } else {
+            resolved_source
+                .filter(|a| a.id == source && a.index != index)
+                .or_else(|| {
+                    adapter::sources()
+                        .into_iter()
+                        .find(|a| a.id == source && a.index != index)
+                })
+        }
+        .ok_or("Select an active IPv4 source.")?;
+        let ips = adapter::addresses();
+        let ip = ips
+            .iter()
+            .find(|&&(i, a, _)| {
+                i == src.index && a == src.ipv4 && !a.is_link_local() && !a.is_loopback()
             })
-            .ok_or("Select an active IPv4 source.")?;
-        let ip = adapter::addresses()
-            .into_iter()
-            .find(|(i, a, _)| *i == src.index && !a.is_link_local() && !a.is_loopback())
             .ok_or("No upstream IPv4.")?
             .1;
         let wan = Uplink {
             ip,
             index: src.index,
         };
+        let target_guid = src.id;
+        let vpn_only = std::env::args().any(|a| a == "--vpn-only");
+        if !eligible_uplink(
+            &src,
+            &ips,
+            index,
+            (!auto_uplink).then_some(target_guid),
+            vpn_only,
+        ) {
+            return Err("Selected adapter or VPN route unavailable.".into());
+        }
+        let initial_name = src.name;
+        let source_name = Arc::new(Mutex::new(initial_name.clone()));
+        let source_name_worker = source_name.clone();
+        let match_listener = windows_dhcp || dhcp_muted;
         // Use the private /24 already assigned by Windows to this Wi-Fi Direct NIC.
         // Only own (and later delete) an address we actually created.
-        let listeners = if windows_dhcp {
+        let listeners = if match_listener {
             adapter::listeners(67)?
         } else {
             vec![]
         };
-        let existing = adapter::addresses()
-            .into_iter()
-            .find_map(|(idx, addr, prefix)| {
-                (idx == index
-                    && prefix == 24
-                    && addr.is_private()
-                    && addr.octets()[3] == 1
-                    && (!windows_dhcp || listeners.contains(&addr)))
-                .then_some(addr)
-            });
+        let existing = select_gateway(&ips, index, &listeners, windows_dhcp, dhcp_muted)?;
         let gateway = existing.unwrap_or(GW);
-        validate(wan, index, gateway, existing.is_some(), windows_dhcp)?;
+        validate_with_ips(
+            &ips,
+            Some(wan),
+            index,
+            gateway,
+            existing.is_some(),
+            windows_dhcp,
+            dhcp_muted,
+        )?;
         if pool.dns.octets()[..3] == gateway.octets()[..3] || pool.dns == ip {
             return Err("Choose external IPv4 DNS.".into());
         }
@@ -251,7 +368,7 @@ impl Server {
             return Err("Missing Wi-Fi Direct MAC.".into());
         }
         let gateway_address = if existing.is_none() {
-            Some(LocalGateway::attach(index)?)
+            Some(LocalGateway::attach(index, gateway)?)
         } else {
             None
         };
@@ -262,19 +379,30 @@ impl Server {
             pool,
             gateway,
         )));
-        if windows_dhcp {
+        {
             let mut router = g.lock().unwrap();
-            router.use_windows_dhcp();
-            if !adapter::listeners(53)?
+            let rules = super::policies::Rules::load(true)?;
+            router.require_approval(rules.approval);
+            for (mac, (rate, limits)) in rules.entries {
+                router.restore(mac, rate, limits);
+            }
+            if windows_dhcp {
+                router.use_windows_dhcp();
+            }
+            let dns_listener = adapter::listeners(53)?
                 .iter()
-                .any(|ip| ip.is_unspecified() || *ip == gateway)
-            {
+                .any(|ip| ip.is_unspecified() || *ip == gateway);
+            if vpn_only && dns_listener {
+                return Err("VPN only requires exclusive gateway DNS.".into());
+            }
+            if !dns_listener {
                 router.forward_gateway_dns();
             }
         }
         let run = Arc::new(AtomicBool::new(true));
         let stop_event = StopEvent::new().map(Arc::new);
         let worker_stop = stop_event.clone();
+        let neighbor_stop = stop_event.clone();
         let active = run.clone();
         let neighbor_active = run.clone();
         let (neighbor_tx, neighbor_rx) = std::sync::mpsc::channel::<std::net::Ipv4Addr>();
@@ -285,8 +413,12 @@ impl Server {
                 if !neighbor_active.load(Ordering::Acquire) {
                     break;
                 }
-                for delay_ms in [50u64, 200, 500] {
-                    thread::sleep(Duration::from_millis(delay_ms));
+                for delay_ms in [50u32, 200, 500] {
+                    if let Some(ev) = &neighbor_stop {
+                        ev.wait(delay_ms);
+                    } else {
+                        thread::sleep(Duration::from_millis(delay_ms as u64));
+                    }
                     if !neighbor_active.load(Ordering::Acquire) {
                         return;
                     }
@@ -299,11 +431,14 @@ impl Server {
                     src.Ipv4.sin_family = AF_INET;
                     src.Ipv4.sin_addr.S_un.S_addr = u32::from_ne_bytes(gateway.octets());
                     if unsafe { ResolveIpNetEntry2(&mut net_row, &src) } == 0 {
-                        if windows_dhcp && net_row.PhysicalAddressLength == 6 {
-                            neighbor_router.lock().unwrap().observe_neighbor(
-                                net_row.PhysicalAddress[..6].try_into().unwrap(),
-                                client_ip,
-                            );
+                        if windows_dhcp
+                            && net_row.PhysicalAddressLength == 6
+                            && let Ok(mac) = net_row.PhysicalAddress[..6].try_into()
+                        {
+                            neighbor_router
+                                .lock()
+                                .unwrap()
+                                .observe_neighbor(mac, client_ip);
                         }
                         break;
                     }
@@ -327,20 +462,80 @@ impl Server {
                 let mut next_check = start + Duration::from_millis(500);
                 let mut early_checks = 0u8;
                 let mut packets = Vec::with_capacity(32);
+                let mut recovered = None;
+                let mut current_wan = wan;
                 while active.load(Ordering::Acquire) {
-                    if windows_dhcp && Instant::now() >= next_neighbors {
+                    let now = Instant::now();
+                    if windows_dhcp && now >= next_neighbors {
                         let neighbors = super::direct::Direct::neighbors(index, windows_dhcp);
                         let mut router = router_state.lock().unwrap();
                         for (mac, ip) in neighbors {
                             router.observe_neighbor(mac, ip);
                         }
-                        next_neighbors = Instant::now() + Duration::from_millis(500);
+                        next_neighbors = now + Duration::from_millis(500);
                     }
-                    if Instant::now() >= next_check {
+                    if now >= next_check {
                         if !active.load(Ordering::Acquire) {
                             break;
                         }
-                        validate(wan, index, gateway, true, windows_dhcp)?;
+                        let mut ips = adapter::addresses();
+                        // Explicit sources stay pinned to the original adapter GUID.
+                        let candidate = if auto_uplink {
+                            adapter::best_source(index)
+                        } else {
+                            adapter::sources()
+                                .into_iter()
+                                .find(|s| s.index != index && s.id == target_guid)
+                        };
+                        let candidate = candidate.filter(|s| {
+                            eligible_uplink(
+                                s,
+                                &ips,
+                                index,
+                                (!auto_uplink).then_some(target_guid),
+                                vpn_only,
+                            )
+                        });
+                        if vpn_only
+                            && adapter::listeners(53)?
+                                .iter()
+                                .any(|ip| ip.is_unspecified() || *ip == gateway)
+                        {
+                            return Err("Gateway DNS changed during VPN sharing.".into());
+                        }
+                        let next = if let Some(cand) = candidate {
+                            if let Ok(mut name) = source_name_worker.lock() {
+                                *name = cand.name;
+                            }
+                            Uplink {
+                                ip: cand.ipv4,
+                                index: cand.index,
+                            }
+                        } else {
+                            Uplink {
+                                ip: Ipv4Addr::UNSPECIFIED,
+                                index: 0,
+                            }
+                        };
+                        if current_wan.ip != next.ip || current_wan.index != next.index {
+                            current_wan = next;
+                            router_state.lock().unwrap().set_uplink(next);
+                        }
+                        if !windows_dhcp && !ips.contains(&(index, gateway, 24)) {
+                            // Drop the old owner before attaching a replacement at the same address.
+                            drop(recovered.take());
+                            recovered = Some(LocalGateway::attach(index, gateway)?);
+                            ips = adapter::addresses();
+                        }
+                        validate_with_ips(
+                            &ips,
+                            None,
+                            index,
+                            gateway,
+                            true,
+                            windows_dhcp,
+                            dhcp_muted,
+                        )?;
                         if let Some(f) = log.as_mut() {
                             use std::io::Write;
                             let router = router_state.lock().unwrap();
@@ -369,11 +564,14 @@ impl Server {
                                 log = None;
                             }
                         }
-                        next_check = if early_checks == 0 {
+                        let after_check = Instant::now();
+                        next_check = if vpn_only {
+                            after_check + Duration::from_millis(500)
+                        } else if early_checks == 0 {
                             early_checks = 1;
-                            Instant::now() + Duration::from_secs(1)
+                            after_check + Duration::from_secs(1)
                         } else {
-                            Instant::now() + Duration::from_secs(3)
+                            after_check + Duration::from_secs(3)
                         };
                     }
                     let mut router = router_state.lock().unwrap();
@@ -409,6 +607,7 @@ impl Server {
         });
         let server = Self {
             status: rx,
+            source_name,
             _gateway: gateway_address,
             windows_dhcp,
             gateway,
@@ -420,7 +619,19 @@ impl Server {
             run,
         };
         server.status.recv_timeout(Duration::from_secs(5))??;
-        Ok((server, src.name))
+        Ok((server, initial_name))
+    }
+    pub fn stats(&self) -> hotsoul_core::gateway::Stats {
+        self.g.lock().unwrap().stats
+    }
+    pub fn offline(&self) -> bool {
+        self.g.lock().unwrap().offline()
+    }
+    pub fn source_name(&self) -> String {
+        self.source_name
+            .lock()
+            .map(|n| n.clone())
+            .unwrap_or_default()
     }
     pub fn failure(&self) -> Option<String> {
         if self.running() {
@@ -446,12 +657,11 @@ impl Server {
         }
     }
     pub fn devices(&self) -> Vec<Device> {
-        self.g
-            .lock()
-            .unwrap()
+        let router = self.g.lock().unwrap();
+        router
             .client_info()
             .map(|(m, ip, rate, name, rx_bps, tx_bps)| {
-                let mbps = (rx_bps as f32 + tx_bps as f32) * 0.000008;
+                let mbps = (rx_bps as f64 + tx_bps as f64) * 0.000008;
                 let speed = if mbps >= 1.0 {
                     format!("{mbps:.1} Mbps")
                 } else if mbps >= 0.001 {
@@ -459,8 +669,16 @@ impl Server {
                 } else {
                     String::new()
                 };
+                let ([up, down], limits, paused) = router.usage(ip).unwrap();
                 Device {
-                    mac: label(m),
+                    usage: format!(
+                        "{}\u{2193} {:.1} MB   \u{2191} {:.1} MB",
+                        if paused { "Paused   " } else { "" },
+                        down as f64 / 1e6,
+                        up as f64 / 1e6
+                    ),
+                    limits,
+                    mac: format_mac(m),
                     ip: ip.to_string(),
                     rate,
                     name: name.to_string(),
@@ -469,16 +687,164 @@ impl Server {
             })
             .collect()
     }
-    pub fn policy(&self, mac: String, ip: String, rate: i32) -> Result<()> {
-        let mut g = self.g.lock().unwrap();
-        let pair = g
+    pub fn policy(
+        &self,
+        mac: String,
+        ip: String,
+        rate: i32,
+        limits: Option<hotsoul_core::gateway::Limits>,
+    ) -> Result<()> {
+        let id = super::policies::mac(&mac).ok_or("Invalid MAC.")?;
+        let addr = ip.parse::<Ipv4Addr>()?;
+        let mut saved = super::policies::Rules::load(true)?;
+        let current = self
+            .g
+            .lock()
+            .unwrap()
             .clients()
-            .find(|(m, i, _)| label(*m) == mac && i.to_string() == ip);
-        if let Some((m, i, _)) = pair
-            && g.policy(m, i, rate)
+            .find(|(m, i, _)| *m == id && *i == addr)
+            .ok_or("Lease changed. Refresh devices.")?
+            .2;
+        let saved_limits = saved
+            .entries
+            .get(&id)
+            .map(|entry| entry.1)
+            .unwrap_or_default();
+        let (rate, caps) = resolve_policy(current, rate, limits, saved_limits)?;
+        saved.entries.insert(id, (rate, caps));
+        saved.save(true)?;
+        let mut g = self.g.lock().unwrap();
+        g.restore(id, rate, caps);
+        // The disk write may outlive an address renewal. Keep the rule on
+        // this MAC, never on a replacement client using its former address.
+        let live = g.clients().find(|(m, _, _)| *m == id).map(|(_, ip, _)| ip);
+        if let Some(ip) = live
+            && !g.policy(id, ip, rate)
         {
-            return Ok(());
+            return Err("Rule saved but could not apply to active lease.".into());
         }
-        Err("Lease changed. Refresh devices.".into())
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn muted_listener_loss_reuses_only_the_hotspot_gateway() {
+        let ap = Ipv4Addr::new(192, 168, 137, 1);
+        let other = Ipv4Addr::new(192, 168, 5, 1);
+        let ips = [(1, other, 24), (4, ap, 24)];
+        assert_eq!(select_gateway(&ips, 4, &[], false, true).unwrap(), Some(ap));
+        assert!(select_gateway(&ips, 4, &[], true, false).is_err());
+        assert!(select_gateway(&ips, 4, &[other], false, true).is_err());
+        assert_eq!(
+            select_gateway(&ips, 4, &[ap], true, false).unwrap(),
+            Some(ap)
+        );
+        assert!(select_gateway(&[(4, ap, 24), (4, other, 24)], 4, &[], false, true).is_err());
+        assert_eq!(select_gateway(&ips, 5, &[], false, false).unwrap(), None);
+    }
+    #[test]
+    fn gateway_validation_rejects_overlap_and_lost_interfaces_before_listener_checks() {
+        let ap = Ipv4Addr::new(192, 168, 137, 1);
+        let ips = [(4, ap, 24), (6, Ipv4Addr::new(192, 168, 137, 42), 24)];
+        assert!(
+            validate_with_ips(&ips, None, 4, ap, true, false, false)
+                .unwrap_err()
+                .to_string()
+                .contains("overlaps")
+        );
+        assert!(
+            validate_with_ips(&[], None, 4, ap, true, false, false)
+                .unwrap_err()
+                .to_string()
+                .contains("lost")
+        );
+    }
+    #[test]
+    fn pinned_vpn_requires_original_adapter_route_and_address() {
+        let id = GUID::from_u128(1);
+        let mut source = adapter::Source {
+            id,
+            name: "Work".into(),
+            index: 4,
+            ipv4: Ipv4Addr::new(10, 0, 0, 2),
+            default_gateway: "On-link".into(),
+            kind: adapter::SourceKind::Vpn,
+        };
+        let ips = [(4, source.ipv4, 24)];
+        assert!(eligible_uplink(&source, &ips, 8, Some(id), true));
+        assert!(!eligible_uplink(&source, &ips, 4, Some(id), true));
+        assert!(!eligible_uplink(&source, &[], 8, Some(id), true));
+        assert!(!eligible_uplink(&source, &ips, 8, None, true));
+        source.id = GUID::from_u128(2);
+        assert!(!eligible_uplink(&source, &ips, 8, Some(id), true));
+        source.id = id;
+        source.default_gateway = "No default route".into();
+        assert!(!eligible_uplink(&source, &ips, 8, Some(id), true));
+        source.default_gateway = "On-link".into();
+        source.kind = adapter::SourceKind::Ethernet;
+        assert!(!eligible_uplink(&source, &ips, 8, Some(id), true));
+        assert!(eligible_uplink(&source, &ips, 8, Some(id), false));
+    }
+
+    #[test]
+    fn blocked_device_keeps_block_until_explicit_unblock() {
+        let custom = Limits {
+            up: 5,
+            down: 10,
+            quota_mb: 500,
+            from_utc: 22,
+            until_utc: 6,
+        };
+        for (rate, limits) in [(5, None), (0, Some(custom)), (-1, Some(custom))] {
+            assert_eq!(
+                resolve_policy(-1, rate, limits, custom),
+                Err("Unblock the device first.")
+            );
+        }
+        assert_eq!(resolve_policy(-1, -1, None, custom), Ok((-1, custom)));
+        assert_eq!(resolve_policy(-1, 0, None, custom), Ok((0, custom)));
+    }
+
+    #[test]
+    fn allowed_device_limit_changes_are_validated() {
+        let custom = Limits {
+            up: 5,
+            down: 10,
+            quota_mb: 500,
+            from_utc: 22,
+            until_utc: 6,
+        };
+        assert_eq!(
+            resolve_policy(0, 0, Some(custom), Limits::default()),
+            Ok((0, custom))
+        );
+        // Preset-only changes clear the separate bandwidth caps but keep quota/schedule.
+        assert_eq!(
+            resolve_policy(0, 10, None, custom),
+            Ok((
+                10,
+                Limits {
+                    up: 0,
+                    down: 0,
+                    ..custom
+                }
+            ))
+        );
+        assert_eq!(
+            resolve_policy(0, 1001, None, Limits::default()),
+            Err("Invalid device limits.")
+        );
+        let invalid = Limits {
+            from_utc: 24,
+            ..custom
+        };
+        assert_eq!(
+            resolve_policy(0, 0, Some(invalid), Limits::default()),
+            Err("Invalid device limits.")
+        );
     }
 }

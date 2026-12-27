@@ -18,6 +18,23 @@ fn count(ip: Ipv4Addr) -> Result<(u32, u64)> {
         Ok((row.InterfaceIndex, row.OutOctets))
     }
 }
+fn ensure_same_client(
+    engine: &mut Engine,
+    direct: bool,
+    dev: &super::network::Device,
+    err: &str,
+) -> Result<()> {
+    let mut state = engine.read()?;
+    if direct {
+        state.devices = super::direct::Direct::current_clients();
+    }
+    if state.devices.len() != 1 || state.devices[0].mac != dev.mac || state.devices[0].ip != dev.ip
+    {
+        return Err(err.into());
+    }
+    Ok(())
+}
+
 fn run(file: &mut std::fs::File, arg: &str) -> Result<()> {
     network::init()?;
     let mut engine = Engine::connect()?;
@@ -51,20 +68,9 @@ fn run(file: &mut std::fs::File, arg: &str) -> Result<()> {
     }
     let dev = s.devices.remove(0);
     for (rate, seconds) in [(0, 10), (1, 14), (0, 8), (-1, 9), (0, 10)] {
-        let mut state = engine.read()?;
-        if direct {
-            state.devices = super::direct::Direct::current_clients();
-        }
-        if state.devices.len() != 1
-            || state.devices[0].mac != dev.mac
-            || state.devices[0].ip != dev.ip
-        {
-            return Err("Test client changed".into());
-        }
+        ensure_same_client(&mut engine, direct, &dev, "Test client changed")?;
         let mut _session = None;
-        let result = if !direct {
-            engine.apply(Command::Policy(dev.mac.clone(), dev.ip.clone(), rate))
-        } else if rate == 0 {
+        let result = if rate == 0 {
             Ok(())
         } else if super::rules::neighbor(&dev.mac) != Some(target) {
             return Err("Address no longer matches".into());
@@ -80,24 +86,16 @@ fn run(file: &mut std::fs::File, arg: &str) -> Result<()> {
         let mut time = Instant::now();
         for _ in 0..seconds {
             std::thread::sleep(Duration::from_secs(1));
-            let mut state = engine.read()?;
-            if direct {
-                state.devices = super::direct::Direct::current_clients();
-            }
-            if state.devices.len() != 1
-                || state.devices[0].mac != dev.mac
-                || state.devices[0].ip != dev.ip
-            {
-                return Err("Device disconnected or changed".into());
-            }
+            ensure_same_client(&mut engine, direct, &dev, "Device disconnected or changed")?;
             let (index, total) = count(target)?;
             if index != idx {
                 return Err("Route changed".into());
             }
+            let elapsed = time.elapsed().as_secs_f64().max(f64::EPSILON);
             writeln!(
                 file,
                 "adapter {index} out {:.3} Mbps",
-                total.saturating_sub(prev) as f64 * 8e-6 / time.elapsed().as_secs_f64()
+                total.saturating_sub(prev) as f64 * 8e-6 / elapsed
             )?;
             time = Instant::now();
             prev = total;

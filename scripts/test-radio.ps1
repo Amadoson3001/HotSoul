@@ -30,15 +30,20 @@ function Test-RadioSequence {
     param([string]$Commands,[string]$Expected)
     $history.Clear()
     $initial=$model.Clone()
-    $original=[Console]::In
+    $original = [Console]::In
+    $reader = [IO.StringReader]::new($Commands)
+    $bandScript = Join-Path (Split-Path -Parent $PSScriptRoot) 'src\platform\band.ps1'
     try {
-        [Console]::SetIn([IO.StringReader]::new($Commands))
-        & "$PSScriptRoot\..\src\platform\band.ps1"
-        if ($LASTEXITCODE -ne 0) { throw 'Radio helper failed' }
+        [Console]::SetIn($reader)
+        $global:LASTEXITCODE = 0
+        & $bandScript
+        if ($LASTEXITCODE -ne 0) { throw "Radio helper failed with exit code $LASTEXITCODE" }
     } finally {
         [Console]::SetIn($original)
+        $reader.Dispose()
     }
-    if (($history -join ',') -ne $Expected) { throw "Unexpected restarts: $history" }
+    $actual = $history -join ','
+    if ($actual -ne $Expected) { throw "Unexpected restarts: $actual (expected $Expected)" }
     foreach ($key in $initial.Keys) {
         if ($initial[$key] -ne $model[$key]) { throw "Failed to restore $key" }
     }

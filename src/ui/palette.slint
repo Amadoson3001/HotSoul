@@ -1,0 +1,64 @@
+// HotSoul design tokens.
+// Dark surfaces lean cool slate-navy so the signal-blue and flame-green
+// accents read as an instrument rather than generic neutral charcoal.
+export global Palette {
+    in-out property <bool> light;
+    in-out property <bool> reduced;
+
+    out property <string> display-font: "Bahnschrift";
+    out property <string> mono-font: "Cascadia Mono";
+
+    out property <color> well: light ? #ffffff : #10151c;
+    out property <color> titlebar: light ? #e6eef7 : #141a23;
+    out property <color> base: light ? #f1f6fc : #151b24;
+    out property <color> drawer: light ? #f8fbff : #1a212c;
+    out property <color> surface: light ? #e2ecf6 : #222a36;
+    out property <color> hover: light ? #d4e4f4 : #2b3543;
+    out property <color> pressed: light ? #c0d5ea : #354151;
+
+    out property <color> line: light ? #c4d2e0 : #2c3746;
+    out property <color> border: light ? #96acc1 : #435268;
+
+    out property <color> text-primary: light ? #102438 : #f2f4f7;
+    out property <color> text-secondary: light ? #334b62 : #c2c9d3;
+    out property <color> text-muted: light ? #486075 : #a7b0bd;
+    out property <color> text-selected-meta: light ? #344f69 : #a8b4c4;
+
+    out property <color> accent-solid: #2468ad;
+    out property <color> accent-hover: #2b72ba;
+    out property <color> accent-pressed: #1c528a;
+    out property <color> accent-line: light ? #1563a6 : #65adff;
+    out property <color> accent-bright: light ? #075a9f : #72b8ff;
+    out property <color> accent-soft: light ? #075694 : #94ccff;
+    out property <color> accent-fill: light ? #cde3fa : #243950;
+    out property <color> accent-border: light ? #8bb7df : #426484;
+    out property <color> accent-badge: light ? #d7e9fb : #1c334a;
+    out property <color> accent-badge-border: light ? #82b0de : #3d6b99;
+    out property <color> accent-callout: light ? #d7e9fb : #192738;
+    out property <color> accent-callout-border: light ? #8bb7df : #385c82;
+    out property <color> accent-callout-text: light ? #0b426f : #e0edff;
+    out property <color> accent-admin-callout: light ? #dce9f6 : #1d2633;
+    out property <color> accent-admin-border: light ? #9db9d6 : #334e6e;
+    out property <color> accent-admin-text: light ? #14456f : #d2e4fa;
+    out property <color> accent-selection: #2a527a;
+
+    // The flame in the HotSoul mark: live sharing, success and the hero ember bar.
+    out property <color> live: #43c995;
+    out property <color> live-switch: #279667;
+    out property <color> live-switch-border: #3fd495;
+    out property <color> live-bg: light ? #ccefe1 : #143528;
+    out property <color> live-text: light ? #06604a : #6ee7b7;
+    out property <color> live-status: light ? #006b50 : #8cf0c6;
+
+    out property <color> danger-dot: #f07980;
+    out property <color> danger-text: light ? #9c1b2c : #f9a3ab;
+    out property <color> danger-bg: light ? #ffe9ed : #2f1b20;
+    out property <color> danger-btn-bg: light ? #ffe9ed : #331e22;
+    out property <color> danger-btn-hover: light ? #ffd4d9 : #42242a;
+    out property <color> danger-btn-pressed: light ? #fac3cc : #4f2a31;
+    out property <color> danger-border: light ? #bd6976 : #874048;
+    out property <color> danger-callout-text: light ? #8b1929 : #fbc0c6;
+
+    out property <color> warn-text: light ? #785014 : #f6c982;
+    out property <color> upload-line: light ? #586f87 : #b4c0d2;
+}

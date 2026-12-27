@@ -4,6 +4,9 @@ $WarningPreference = 'SilentlyContinue'
 $ProgressPreference = 'SilentlyContinue'
 $requested = [Console]::ReadLine()
 if ($requested -notin '24','5') { exit 1 }
+$description = 'Intel(R) Dual Band Wireless-AC 8265'
+$id = $null
+$name = $null
 $previous = @{}
 $changes = @{}
 $ready = $false
@@ -23,7 +26,7 @@ function Restart-Radio {
     Restart-NetAdapter -Name $name -Confirm:$false
     for ($i=0;$i -lt 40;$i++) {
         $current = Get-NetAdapter -Name $name -ErrorAction SilentlyContinue
-        if ($current.InterfaceGuid -eq $id -and $current.Status -in 'Disconnected','Up') { return }
+        if ($null -ne $current -and $current.InterfaceGuid -eq $id -and $current.Status -in 'Disconnected','Up') { return }
         Start-Sleep -Milliseconds 250
     }
     throw 'Wi-Fi restart timed out.'
@@ -31,7 +34,6 @@ function Restart-Radio {
 function Apply-RadioBand([string]$band) {
     $mode = if ($band -eq '24') { '32' } else { '17' }
     $width = if ($band -eq '24') { 'ChannelWidth24' } else { 'ChannelWidth52' }
-    $description='Intel(R) Dual Band Wireless-AC 8265'
     $adapters=Get-NetAdapter -IncludeHidden
     $cards=@($adapters | Where-Object { $_.HardwareInterface -and $_.InterfaceDescription -eq $description })
     if ($cards.Count -ne 1) {throw 'Band switch needs one Intel 8265.'}
@@ -46,13 +48,15 @@ function Apply-RadioBand([string]$band) {
     $before=Read-RadioProperties -keys @($wanted.Keys)
     foreach ($key in $wanted.Keys) {
         $prop=$before[$key]
+        if ($null -eq $prop.RegistryValue -or $prop.RegistryValue.Count -eq 0) {throw 'Missing Intel radio setting.'}
+        $curVal=[string]$prop.RegistryValue[0]
         if ($prop.ValidRegistryValues -notcontains $wanted[$key]) {throw 'Unsupported Intel radio mode.'}
-        if ($changes.ContainsKey($key) -and $prop.RegistryValue[0] -ne $changes[$key]) {throw 'Radio setting changed externally.'}
-        if (!$previous.ContainsKey($key)) { $previous[$key]=[string]$prop.RegistryValue[0] }
+        if ($changes.ContainsKey($key) -and $curVal -ne $changes[$key]) {throw 'Radio setting changed externally.'}
+        if (!$previous.ContainsKey($key)) { $previous[$key]=$curVal }
     }
     $restart=$false
     foreach ($key in $wanted.Keys) {
-        if ($before[$key].RegistryValue[0] -ne $wanted[$key]) {
+        if ([string]$before[$key].RegistryValue[0] -ne $wanted[$key]) {
             Set-RadioProperty $key $wanted[$key]
             $changes[$key]=$wanted[$key]
             $restart=$true
@@ -62,13 +66,11 @@ function Apply-RadioBand([string]$band) {
         Restart-Radio
         $after=Read-RadioProperties -keys @($wanted.Keys)
         foreach ($key in $wanted.Keys) {
-            if ($after[$key].RegistryValue[0] -ne $wanted[$key]) {throw 'Radio mode rejected.'}
+            if ([string]$after[$key].RegistryValue[0] -ne $wanted[$key]) {throw 'Radio mode rejected.'}
         }
     }
     [Console]::WriteLine('READY')
 }
-$description='Intel(R) Dual Band Wireless-AC 8265'
-$id=$null
 try {
     Apply-RadioBand $requested
     $ready=$true
@@ -79,11 +81,11 @@ try {
             Apply-RadioBand $requested
         } elseif ($next -eq 'CHECK') {
             $card=Get-NetAdapter -Name $name
-            if ($card.InterfaceGuid -ne $id -or $card.Status -ne 'Disconnected') {throw 'Wi-Fi changed. Disconnect and retry.'}
+            if ($null -eq $card -or $card.InterfaceGuid -ne $id -or $card.Status -ne 'Disconnected') {throw 'Wi-Fi changed. Disconnect and retry.'}
             $settings=Read-RadioProperties -keys @($previous.Keys)
             foreach ($key in $previous.Keys) {
                 $expected=if ($changes.ContainsKey($key)) { $changes[$key] } else { $previous[$key] }
-                if ($settings[$key].RegistryValue[0] -ne $expected) { throw 'Wi-Fi settings changed. Retry.' }
+                if ([string]$settings[$key].RegistryValue[0] -ne $expected) { throw 'Wi-Fi settings changed. Retry.' }
             }
             [Console]::WriteLine('READY')
         } else { break }
@@ -94,10 +96,10 @@ try {
     if ($changes.Count) {
         $restore=$false
         $card=Get-NetAdapter -Name $name
-        if ($card.InterfaceGuid -ne $id) {throw 'Adapter changed before restore.'}
+        if ($null -eq $card -or $card.InterfaceGuid -ne $id) {throw 'Adapter changed before restore.'}
         $currentValues=Read-RadioProperties -keys @($changes.Keys)
         foreach ($key in $changes.Keys) {
-            if ($previous[$key] -ne $changes[$key] -and $currentValues[$key].RegistryValue[0] -eq $changes[$key]) {
+            if ($previous[$key] -ne $changes[$key] -and [string]$currentValues[$key].RegistryValue[0] -eq $changes[$key]) {
                 Set-RadioProperty $key $previous[$key]
                 $restore=$true
             }

@@ -1,7 +1,9 @@
 pub(crate) mod adapter;
+mod automation;
 mod dhcp;
 mod direct;
 pub(crate) mod network;
+mod policies;
 mod port;
 mod radio;
 mod rules;

@@ -5,8 +5,15 @@ pub fn path(name: &str) -> PathBuf {
     static DIRECTORY: OnceLock<PathBuf> = OnceLock::new();
     DIRECTORY
         .get_or_init(|| {
+            #[cfg(windows)]
             let root = std::env::var_os("LOCALAPPDATA")
                 .map(PathBuf::from)
+                .unwrap_or_else(std::env::temp_dir);
+            #[cfg(not(windows))]
+            let root = std::env::var_os("XDG_STATE_HOME")
+                .map(PathBuf::from)
+                .filter(|p| p.is_absolute())
+                .or_else(|| std::env::home_dir().map(|home| home.join(".local/state")))
                 .unwrap_or_else(std::env::temp_dir);
             let directory = root.join("HotSoul").join("Diagnostics");
             // The caller decides whether a failed diagnostic write is fatal.

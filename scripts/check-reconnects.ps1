@@ -10,8 +10,13 @@ $adapter = @(Get-NetAdapter -IncludeHidden | Where-Object {
     $_.Status -eq 'Up' -and $_.InterfaceDescription -like '*Wi-Fi Direct*'
 })
 if ($GatewayAddress) {
-    $gateway = Get-NetIPAddress -IPAddress $GatewayAddress -AddressFamily IPv4
-    $adapter = @($adapter | Where-Object { $_.InterfaceIndex -in $gateway.InterfaceIndex })
+    $parsedIp = $null
+    if (![Net.IPAddress]::TryParse($GatewayAddress, [ref]$parsedIp) -or $parsedIp.AddressFamily -ne [Net.Sockets.AddressFamily]::InterNetwork) {
+        throw "Invalid IPv4 -GatewayAddress: $GatewayAddress"
+    }
+    $gateway = @(Get-NetIPAddress -IPAddress $GatewayAddress -AddressFamily IPv4 -ErrorAction Stop)
+    $indices = @($gateway | ForEach-Object { $_.InterfaceIndex })
+    $adapter = @($adapter | Where-Object { $_.InterfaceIndex -in $indices })
 }
 if ($adapter.Count -ne 1) { throw 'Start one hotspot or specify -GatewayAddress from the dashboard.' }
 $adapter = $adapter[0]
@@ -22,15 +27,29 @@ if ($WatchSeconds) {
     Write-Output "Keep one phone connected for $WatchSeconds seconds."
     Start-Sleep -Seconds $WatchSeconds
 }
-$filter = @{LogName=$log; Id=20020,11004,8006,8007; StartTime=$start.AddMinutes(-$HistoryMinutes)}
-$events = @(Get-WinEvent -FilterHashtable $filter -ErrorAction Stop | Sort-Object RecordId)
+$filter = @{ LogName = $log; Id = 20020, 11004, 8006, 8007; StartTime = $start.AddMinutes(-$HistoryMinutes) }
+$events = @()
+try {
+    $events = @(Get-WinEvent -FilterHashtable $filter -ErrorAction Stop | Sort-Object RecordId)
+} catch [Exception] {
+    if ($_.FullyQualifiedErrorId -notlike 'NoMatchingEventsFound*') { throw }
+}
 $joined = $null
 $drops = 0
 $restarts = 0
 foreach ($event in $events) {
-    $fields = ([xml]$event.ToXml()).Event.EventData.Data
-    $guidField = $fields | Where-Object { $_.Name -in 'DeviceGuid','InterfaceGuid' }
-    if (!$guidField -or [guid]$guidField.InnerText -ne $id) { continue }
+    $fields = @(([xml]$event.ToXml()).Event.EventData.Data)
+    $matched = $false
+    foreach ($field in $fields) {
+        if ($field.Name -in 'DeviceGuid', 'InterfaceGuid') {
+            $eventGuid = [guid]::Empty
+            if ([guid]::TryParse($field.InnerText, [ref]$eventGuid) -and $eventGuid -eq $id) {
+                $matched = $true
+                break
+            }
+        }
+    }
+    if (!$matched) { continue }
     $time = $event.TimeCreated
     $inWindow = !$WatchSeconds -or $time -ge $start
     switch ($event.Id) {
