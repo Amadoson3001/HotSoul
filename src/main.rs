@@ -289,6 +289,144 @@ fn click(ui: &Dashboard, x: f32, y: f32) {
         .dispatch_event(WindowEvent::PointerReleased { position, button });
 }
 
+fn split_list(raw: &str) -> impl Iterator<Item = &str> {
+    raw.split([',', ';', ' ', '\t', '\r', '\n'])
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+}
+
+fn parse_ip_list(raw: &str, label: &str) -> Result<Vec<std::net::Ipv4Addr>, String> {
+    split_list(raw)
+        .map(|value| {
+            value
+                .parse::<std::net::Ipv4Addr>()
+                .map_err(|_| format!("Invalid {label} address: {value}"))
+        })
+        .collect()
+}
+
+#[allow(clippy::too_many_arguments)]
+fn corporate_from_fields(
+    domain: &str,
+    dns1: &str,
+    dns2: &str,
+    dcs: &str,
+    protected: &str,
+    internet_dns: &str,
+    approved: &str,
+    public_dns: bool,
+    default_blocked: bool,
+    protect_internal: bool,
+    prevent_guest: bool,
+    stop_on_failure: bool,
+) -> Result<hotsoul_core::corporate::CorporateConfig, String> {
+    let dns_raw = if dns2.trim().is_empty() {
+        dns1.to_string()
+    } else {
+        format!("{dns1}, {dns2}")
+    };
+    let dns_servers = parse_ip_list(&dns_raw, "corporate DNS")?;
+    let domain_controllers = parse_ip_list(dcs, "domain controller")?;
+    let protected_networks = split_list(protected)
+        .map(|value| value.parse::<hotsoul_core::corporate::Ipv4Network>())
+        .collect::<Result<Vec<_>, _>>()?;
+    let internet_dns = parse_ip_list(internet_dns, "internet-only DNS")?;
+    let mut approved_resources = Vec::new();
+    for value in split_list(approved) {
+        if value.contains('|') {
+            approved_resources.push(
+                value
+                    .parse::<hotsoul_core::corporate::ApprovedResource>()
+                    .map_err(|error| format!("Invalid approved resource: {error}"))?,
+            );
+        } else {
+            let network = value.parse::<hotsoul_core::corporate::Ipv4Network>()?;
+            approved_resources.push(hotsoul_core::corporate::ApprovedResource::new(
+                network,
+                Vec::new(),
+            ));
+        }
+    }
+    let config = hotsoul_core::corporate::CorporateConfig {
+        domain: domain.trim().trim_end_matches('.').to_ascii_lowercase(),
+        dns_servers,
+        domain_controllers,
+        protected_networks,
+        internet_dns,
+        approved_resources,
+        default_access: hotsoul_core::corporate::CorporateAccess::InternetOnly,
+        default_blocked,
+        corporate_public_dns: public_dns,
+        protect_internal_networks: protect_internal,
+        prevent_guest_corporate_dns: prevent_guest,
+        stop_on_enforcement_failure: stop_on_failure,
+        ..Default::default()
+    };
+    config.validate()?;
+    Ok(config)
+}
+
+fn set_corporate_fields(ui: &Dashboard, config: &hotsoul_core::corporate::CorporateConfig) {
+    ui.set_corp_domain(config.domain.clone().into());
+    ui.set_corp_dns_primary(
+        config
+            .dns_servers
+            .first()
+            .map(ToString::to_string)
+            .unwrap_or_default()
+            .into(),
+    );
+    ui.set_corp_dns_secondary(
+        config
+            .dns_servers
+            .get(1)
+            .map(ToString::to_string)
+            .unwrap_or_default()
+            .into(),
+    );
+    ui.set_corp_dcs(
+        config
+            .domain_controllers
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+            .join(", ")
+            .into(),
+    );
+    ui.set_corp_protected(
+        config
+            .protected_networks
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+            .join(", ")
+            .into(),
+    );
+    ui.set_corp_internet_dns(
+        config
+            .internet_dns
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+            .join(", ")
+            .into(),
+    );
+    ui.set_corp_approved(
+        config
+            .approved_resources
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+            .join(", ")
+            .into(),
+    );
+    ui.set_corp_public_dns(config.corporate_public_dns);
+    ui.set_corp_default_blocked(config.default_blocked);
+    ui.set_corp_protect_internal(config.protect_internal_networks);
+    ui.set_corp_prevent_guest_dns(config.prevent_guest_corporate_dns);
+    ui.set_corp_stop_on_failure(config.stop_on_enforcement_failure);
+}
+
 fn snapshot(ui: &impl ComponentHandle, path: &str) {
     // Only sample-data checks take snapshots. A failed write must fail the check.
     slint::platform::update_timers_and_animations();
@@ -326,7 +464,54 @@ fn main() -> Result<(), slint::PlatformError> {
     result
 }
 
+#[cfg(windows)]
+fn work_area() -> Option<(i32, i32, i32, i32)> {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{SPI_GETWORKAREA, SystemParametersInfoW};
+    #[repr(C)]
+    struct Rect {
+        left: i32,
+        top: i32,
+        right: i32,
+        bottom: i32,
+    }
+    let mut rect = Rect {
+        left: 0,
+        top: 0,
+        right: 0,
+        bottom: 0,
+    };
+    let ok = unsafe { SystemParametersInfoW(SPI_GETWORKAREA, 0, (&raw mut rect).cast(), 0) };
+    (ok != 0 && rect.right > rect.left && rect.bottom > rect.top).then_some((
+        rect.left,
+        rect.top,
+        rect.right,
+        rect.bottom,
+    ))
+}
+
 fn run() -> Result<(), slint::PlatformError> {
+    let args: Vec<String> = std::env::args().collect();
+    let mut explicit_data_dir = false;
+    if let Some(directory) = args.iter().find_map(|arg| arg.strip_prefix("--data-dir=")) {
+        let directory = directory.trim_matches('"');
+        if !directory.is_empty() && std::path::Path::new(directory).is_absolute() {
+            hotsoul_core::corporate::set_default_directory(std::path::PathBuf::from(directory));
+            explicit_data_dir = true;
+        }
+    }
+    #[cfg(windows)]
+    if !explicit_data_dir {
+        // If HotSoul was launched as a different elevated admin account, use
+        // the interactive desktop user's settings/rules directory.
+        if let Some(directory) = platform::adapter::interactive_user_data_directory() {
+            let current = std::env::var_os("LOCALAPPDATA")
+                .map(std::path::PathBuf::from)
+                .map(|root| root.join("HotSoul"));
+            if current.as_deref() != Some(directory.as_path()) {
+                hotsoul_core::corporate::set_default_directory(directory);
+            }
+        }
+    }
     if std::env::args().nth(1).as_deref() == Some("--core-check") {
         let Some(report) = hotsoul_core::self_check() else {
             std::process::exit(1)
@@ -435,8 +620,11 @@ fn run() -> Result<(), slint::PlatformError> {
     let report = ui.as_weak();
     ui.on_copy_report(move ||{
         let Some(u)=report.upgrade() else {return false};
-        let text=format!("HotSoul {}\nAdmin {} / Npcap {} / ICS restricted {}\nSharing {} / Direct {} / Router {}\nHealth {} / DHCP {} / Uptime {} seconds\n{}",
-            env!("CARGO_PKG_VERSION"),u.get_admin(),u.get_npcap(),u.get_restricted(),u.get_sharing(),u.get_direct(),u.get_custom(),u.get_health(),u.get_dhcp_provider(),u.get_uptime(),u.get_session());
+        let text=format!("HotSoul {}\nAdmin {} / Npcap {} / ICS restricted {}\nSharing {} / Direct {} / Router {} / Corporate {}\nHealth {} / DHCP {} / Uptime {} seconds\nCorporate running {} / Windows filters installed {} / DNS {} / discovery {} / DCs {} / DNS isolation and IPv6 protection unverified\nCorporate DNS listener conflicts {} / subnet overlap {}\nCorporate devices {} / internet-only {} / blocked {}\n{}",
+            env!("CARGO_PKG_VERSION"),u.get_admin(),u.get_npcap(),u.get_restricted(),u.get_sharing(),u.get_direct(),u.get_custom(),u.get_corporate(),u.get_health(),u.get_dhcp_provider(),u.get_uptime(),
+            u.get_corp_running(),u.get_corp_enforced(),u.get_corp_dns_status(),u.get_corp_discovery_status(),u.get_corp_dc_status(),
+            u.get_corp_dns_conflicts(),u.get_corp_subnet_overlap(),
+            u.get_corp_corporate_count(),u.get_corp_internet_count(),u.get_corp_blocked_count(),u.get_session());
         u.invoke_copy_text(text.into())
     });
     ui.on_source_index(|name, profiles| {
@@ -563,6 +751,7 @@ fn run() -> Result<(), slint::PlatformError> {
         ui.set_choice(cfg.choice.clone().into());
         ui.set_theme(cfg.theme);
         ui.set_custom(cfg.custom);
+        ui.set_corporate(cfg.corporate);
         ui.set_windows_dhcp(cfg.windows_dhcp);
         ui.set_mobile(cfg.mobile);
         ui.set_target_band(cfg.target_band);
@@ -575,7 +764,152 @@ fn run() -> Result<(), slint::PlatformError> {
         if !cfg.last_ssid.is_empty() {
             ui.set_ssid(cfg.last_ssid.clone().into());
         }
+        ui.set_corp_internet_dns(cfg.dns.clone().into());
+        match hotsoul_core::corporate::CorporateConfig::load() {
+            Ok(config) => set_corporate_fields(&ui, &config),
+            Err(error) => {
+                if hotsoul_core::corporate::CorporateConfig::path().exists() {
+                    ui.set_corp_status(
+                        format!("Saved corporate configuration invalid: {error}").into(),
+                    );
+                }
+            }
+        }
         *last_saved_cfg.borrow_mut() = Some(cfg);
+    }
+    let corporate_state = ui.as_weak();
+    ui.on_save_corporate(move || {
+        let Some(u) = corporate_state.upgrade() else {
+            return;
+        };
+        if u.get_sharing() || u.get_busy() {
+            u.set_corp_status("Turn off sharing to change corporate settings.".into());
+            return;
+        }
+        let built = corporate_from_fields(
+            u.get_corp_domain().as_str(),
+            u.get_corp_dns_primary().as_str(),
+            u.get_corp_dns_secondary().as_str(),
+            u.get_corp_dcs().as_str(),
+            u.get_corp_protected().as_str(),
+            u.get_corp_internet_dns().as_str(),
+            u.get_corp_approved().as_str(),
+            u.get_corp_public_dns(),
+            u.get_corp_default_blocked(),
+            u.get_corp_protect_internal(),
+            u.get_corp_prevent_guest_dns(),
+            u.get_corp_stop_on_failure(),
+        );
+        match built {
+            Ok(config) => match config.save() {
+                Ok(()) => u.set_corp_status(
+                    "Corporate settings saved. Review and Save is required before starting.".into(),
+                ),
+                Err(error) => u.set_corp_status(error.into()),
+            },
+            Err(error) => u.set_corp_status(error.into()),
+        }
+    });
+    #[cfg(windows)]
+    {
+        let suggest_state = ui.as_weak();
+        ui.on_suggest_corporate(move |choice| {
+            let Some(u) = suggest_state.upgrade() else {
+                return;
+            };
+            let source = platform::adapter::sources()
+                .into_iter()
+                .find(|source| source.name == choice.as_str());
+            let Some(source) = source else {
+                u.set_corp_status("Select an active upstream adapter first.".into());
+                return;
+            };
+            let Some(suggestion) = platform::adapter::suggest_corporate(&source) else {
+                u.set_corp_status("Could not read adapter suggestions.".into());
+                return;
+            };
+            if !suggestion.dns_suffix.is_empty() {
+                u.set_corp_domain(
+                    suggestion
+                        .dns_suffix
+                        .trim_start_matches('.')
+                        .to_ascii_lowercase()
+                        .into(),
+                );
+            }
+            let mut dns = suggestion.dns.into_iter();
+            if let Some(primary) = dns.next() {
+                u.set_corp_dns_primary(primary.to_string().into());
+                u.set_corp_dns_secondary(dns.next().map(|ip| ip.to_string()).unwrap_or_default().into());
+            }
+            let mut networks: Vec<hotsoul_core::corporate::Ipv4Network> = suggestion
+                .routes
+                .into_iter()
+                .filter(|network| {
+                    let address = network.network();
+                    network.prefix() <= 30
+                        && !address.is_unspecified()
+                        && !address.is_loopback()
+                        && !address.is_multicast()
+                        && !address.is_broadcast()
+                        && !address.is_link_local()
+                })
+                .collect();
+            if networks.is_empty()
+                && let Some(network) = hotsoul_core::corporate::Ipv4Network::new(
+                    suggestion.address,
+                    suggestion.prefix,
+                )
+            {
+                networks.push(network);
+            }
+            if !networks.is_empty() {
+                u.set_corp_protected(
+                    networks
+                        .iter()
+                        .map(ToString::to_string)
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                        .into(),
+                );
+            }
+            if !suggestion.internet_dns.is_empty() {
+                u.set_corp_internet_dns(
+                    suggestion
+                        .internet_dns
+                        .iter()
+                        .take(2)
+                        .map(ToString::to_string)
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                        .into(),
+                );
+            } else if u.get_corp_internet_dns().trim().is_empty()
+                && let Some(config) = config::Config::load().dns.parse::<std::net::Ipv4Addr>().ok()
+                && hotsoul_core::corporate::config::is_public_unicast(config)
+            {
+                u.set_corp_internet_dns(config.to_string().into());
+            }
+            u.set_corp_status("Suggested from adapter. Review fields, domain controllers and internet DNS before saving.".into());
+        });
+    }
+    #[cfg(not(windows))]
+    {
+        let suggest_state = ui.as_weak();
+        ui.on_suggest_corporate(move |_| {
+            if let Some(u) = suggest_state.upgrade() {
+                u.set_corp_status("Adapter suggestions require Windows.".into());
+            }
+        });
+    }
+    #[cfg(windows)]
+    if checking {
+        let checking_corp = ui.as_weak();
+        ui.on_test_corporate(move || {
+            if let Some(u) = checking_corp.upgrade() {
+                u.set_corp_status("Corporate test requires a running hotspot.".into());
+            }
+        });
     }
     let weak_prefs = ui.as_weak();
     let (write_tx, write_rx) = std::sync::mpsc::channel::<Option<config::Config>>();
@@ -603,6 +937,7 @@ fn run() -> Result<(), slint::PlatformError> {
         };
         let choice = u.get_choice();
         let custom = u.get_custom();
+        let corporate = u.get_corporate();
         let windows_dhcp = u.get_windows_dhcp();
         let mobile = u.get_mobile();
         let target_band = u.get_target_band();
@@ -624,6 +959,7 @@ fn run() -> Result<(), slint::PlatformError> {
             && p.theme == u.get_theme()
             && p.choice == choice.as_str()
             && p.custom == custom
+            && p.corporate == corporate
             && p.windows_dhcp == windows_dhcp
             && p.mobile == mobile
             && p.target_band == target_band
@@ -641,6 +977,7 @@ fn run() -> Result<(), slint::PlatformError> {
             choice: choice.to_string(),
             theme: u.get_theme(),
             custom,
+            corporate,
             windows_dhcp,
             mobile,
             target_band,
@@ -710,9 +1047,25 @@ fn run() -> Result<(), slint::PlatformError> {
     let resize = ui.as_weak();
     ui.on_resize_height(move |h| {
         if let Some(u) = resize.upgrade() {
-            let width = u.window().size().width as f32 / u.window().scale_factor();
-            u.window()
-                .set_size(LogicalSize::new(width, h.clamp(WINDOW_H, 1040.)));
+            let scale = u.window().scale_factor().max(0.1);
+            let width = u.window().size().width as f32 / scale;
+            let desired = h.clamp(WINDOW_H, 1040.);
+            #[cfg(windows)]
+            if let Some((left, top, right, bottom)) = work_area() {
+                let max_height = ((bottom - top) as f32 / scale).max(WINDOW_H);
+                let height = desired.min(max_height);
+                let physical_height = (height * scale).round() as i32;
+                let physical_width = (width * scale).round() as i32;
+                let position = u.window().position();
+                let y = position.y.clamp(top, (bottom - physical_height).max(top));
+                let x = position.x.clamp(left, (right - physical_width).max(left));
+                if x != position.x || y != position.y {
+                    u.window().set_position(slint::PhysicalPosition::new(x, y));
+                }
+                u.window().set_size(LogicalSize::new(width, height));
+                return;
+            }
+            u.window().set_size(LogicalSize::new(width, desired));
         }
     });
     let mut last_width = COMPACT_W;
@@ -1046,6 +1399,7 @@ fn run() -> Result<(), slint::PlatformError> {
                             mac: "02:00:00:00:00:01".into(),
                             ip: "192.168.137.21".into(),
                             rate: 0,
+                            access: 0,
                             name: "iPhone".into(),
                             speed: "12.4 Mbps".into(),
                             ..Default::default()
@@ -1054,6 +1408,7 @@ fn run() -> Result<(), slint::PlatformError> {
                             mac: "02:00:00:00:00:02".into(),
                             ip: "192.168.137.22".into(),
                             rate: 5,
+                            access: 1,
                             name: "Laptop".into(),
                             speed: "1.8 Mbps".into(),
                             ..Default::default()
@@ -1211,9 +1566,10 @@ fn run() -> Result<(), slint::PlatformError> {
                 u.set_network_settings(true);
                 u.set_restricted(false);
                 snapshot(&u, "routing.png");
-                // Rust router segmented button
-                click(&u, 654., 321.);
+                // Rust router segmented button (three modes: ICS / Router / Corporate)
+                click(&u, 565., 321.);
                 assert!(u.get_draft_custom());
+                assert!(!u.get_draft_corporate());
                 assert!(!u.get_draft_windows_dhcp());
                 snapshot(&u, "advanced-closed.png");
                 click(&u, 664., 368.);
@@ -1316,6 +1672,83 @@ fn run() -> Result<(), slint::PlatformError> {
                     click(&u, 288., 206.);
                     assert!(u.get_ready());
                     u.set_note("Ready".into());
+                    // Corporate NAT settings, device access selector and diagnostics snapshots.
+                    u.set_corporate(false);
+                    u.set_custom(false);
+                    u.invoke_open(0);
+                    u.invoke_open(3);
+                    u.set_network_settings(true);
+                    click(&u, 680., 321.);
+                    assert!(u.get_draft_corporate() && u.get_draft_custom());
+                    u.set_corp_domain("corp.example.com".into());
+                    u.set_corp_dns_primary("10.10.0.10".into());
+                    u.set_corp_dns_secondary("10.10.0.11".into());
+                    u.set_corp_dcs("10.10.0.10, 10.10.0.11".into());
+                    u.set_corp_protected("10.10.0.0/16".into());
+                    u.set_corp_internet_dns("1.1.1.1".into());
+                    u.set_corp_approved("10.10.30.0/24".into());
+                    u.set_corp_status("Saved".into());
+                    snapshot(&u, "corporate-settings.png");
+                    u.set_corp_status("Example invalid setting".into());
+                    snapshot(&u, "corporate-settings-error.png");
+                    u.invoke_commit_network();
+                    assert!(u.get_corporate() && u.get_custom());
+                    u.set_clients(slint::ModelRc::from(
+                        &[
+                            Client {
+                                mac: "02:00:00:00:00:01".into(),
+                                ip: "192.168.137.21".into(),
+                                rate: 0,
+                                access: 0,
+                                name: "Personal-Phone".into(),
+                                ..Default::default()
+                            },
+                            Client {
+                                mac: "02:00:00:00:00:02".into(),
+                                ip: "192.168.137.22".into(),
+                                rate: 0,
+                                access: 1,
+                                name: "Work-Laptop".into(),
+                                ..Default::default()
+                            },
+                            Client {
+                                mac: "02:00:00:00:00:03".into(),
+                                ip: "192.168.137.23".into(),
+                                rate: -1,
+                                access: 2,
+                                name: "Unknown-Device".into(),
+                                ..Default::default()
+                            },
+                        ][..],
+                    ));
+                    u.invoke_open(1);
+                    u.set_busy(false);
+                    u.set_selected("02:00:00:00:00:02".into());
+                    snapshot(&u, "corporate-devices.png");
+                    u.set_clients(Default::default());
+                    u.invoke_open(3);
+                    u.set_diagnostics(true);
+                    u.set_sharing(true);
+                    u.set_direct(true);
+                    u.set_corp_running(true);
+                    u.set_corp_enforced(true);
+                    u.set_corp_dns_status("Reachable".into());
+                    u.set_corp_discovery_status("Successful".into());
+                    u.set_corp_dc_status("2 available".into());
+                    u.set_corp_dns_conflicts("None".into());
+                    u.set_corp_subnet_overlap("None".into());
+                    u.set_corp_corporate_count(2);
+                    u.set_corp_internet_count(4);
+                    u.set_corp_blocked_count(1);
+                    snapshot(&u, "corporate-diagnostics.png");
+                    u.set_sharing(false);
+                    u.set_direct(false);
+                    u.set_corporate(false);
+                    u.set_custom(false);
+                    u.set_corp_running(false);
+                    u.set_corp_enforced(false);
+                    u.invoke_open(0);
+                    u.set_note("Ready".into());
                     // Start the final wait only after the last interaction. A slow
                     // machine may still be writing the other snapshots at 4 s.
                     slint::Timer::single_shot(Duration::from_millis(1300), move || {
@@ -1347,6 +1780,88 @@ fn run() -> Result<(), slint::PlatformError> {
         let _ = thread.join();
     }
     result
+}
+
+#[test]
+fn corporate_settings_build_validated_profile() {
+    let config = corporate_from_fields(
+        "Corp.Example.com.",
+        "10.10.0.10",
+        "10.10.0.11",
+        "10.10.0.10, 10.10.0.11",
+        "10.10.0.0/16, 203.0.113.0/24",
+        "1.1.1.1, 8.8.8.8",
+        "10.10.30.0/24|443+445",
+        true,
+        true,
+        true,
+        true,
+        true,
+    )
+    .unwrap();
+    assert_eq!(config.domain, "corp.example.com");
+    assert_eq!(config.dns_servers.len(), 2);
+    assert_eq!(config.approved_resources[0].ports, vec![443, 445]);
+    assert!(config.default_blocked);
+    assert!(config.corporate_public_dns);
+    assert_eq!(
+        config.default_access,
+        hotsoul_core::corporate::CorporateAccess::InternetOnly
+    );
+    for (domain, dns, internet, protect, guest, stop) in [
+        (
+            "corp.example.com",
+            "10.10.0.10",
+            "10.10.0.53",
+            true,
+            true,
+            true,
+        ),
+        (
+            "corp.example.com",
+            "10.10.0.10",
+            "1.1.1.1",
+            false,
+            true,
+            true,
+        ),
+        (
+            "corp.example.com",
+            "10.10.0.10",
+            "1.1.1.1",
+            true,
+            false,
+            true,
+        ),
+        (
+            "corp.example.com",
+            "10.10.0.10",
+            "1.1.1.1",
+            true,
+            true,
+            false,
+        ),
+        ("bad domain", "10.10.0.10", "1.1.1.1", true, true, true),
+    ] {
+        assert!(
+            corporate_from_fields(
+                domain,
+                dns,
+                "",
+                "10.10.0.10",
+                "10.10.0.0/16",
+                internet,
+                "",
+                false,
+                false,
+                protect,
+                guest,
+                stop,
+            )
+            .is_err(),
+            "{domain} {dns} {internet} {protect} {guest} {stop}"
+        );
+    }
 }
 
 #[test]

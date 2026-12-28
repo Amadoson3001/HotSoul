@@ -23,8 +23,9 @@ Older Windows releases and Windows installations without the desktop networking 
 | Let Windows manage the hotspot and address leases | Mobile Hotspot | Windows ICS |
 | Use Wi-Fi Direct with Windows-managed routing | Wi-Fi Direct | Windows ICS |
 | Set your own DHCP pool, lease duration and DNS server | Wi-Fi Direct | HotSoul router (experimental) |
+| Give selected devices controlled access to a corporate AD network while other devices stay internet-only | Wi-Fi Direct | Corporate NAT (optional) |
 
-The HotSoul router is written in Rust and uses [Npcap](https://npcap.com/#download) on the hotspot interface. It forwards IPv4 TCP and UDP traffic through the selected internet connection. Windows still controls the radio. See [routing limits](#optional-startup-and-recovery) before relying on a VPN or device policy.
+The HotSoul router is written in Rust and uses [Npcap](https://npcap.com/#download) on the hotspot interface. It forwards IPv4 TCP and UDP traffic through the selected internet connection. Windows still controls the radio. Corporate NAT reuses that engine with a centralized destination policy, per-device DNS relay selection and Windows Filtering Platform (WFP) guard filters. See [Corporate NAT](#corporate-nat) and [routing limits](#optional-startup-and-recovery) before relying on a VPN or device policy.
 
 ## Build on Windows
 
@@ -85,6 +86,69 @@ Select a device and choose **Limits**. Windows ICS supports download shaping. Ho
 - With HotSoul router selected and sharing off, open **Devices** and choose **Require** to start unknown MAC addresses blocked. Select **Unblock** to approve a device. **Allow new** disables this default. Existing explicit rules remain in place.
 - Windows ICS and the router save separate rules under `%LOCALAPPDATA%\HotSoul`. Router rules apply on registration. ICS restores a rule after it observes the client and verifies its current IPv4 neighbor entry. Traffic can pass before ICS restoration. A changed or randomized MAC is a different identity.
 - A tray notification identifies each newly observed MAC once per session. Windows notification settings control delivery.
+
+## Corporate NAT
+
+Corporate NAT is an opt-in sharing mode for connecting personal and corporate devices to the same Wi-Fi Direct hotspot while limiting which devices can reach corporate destinations. It requires Windows 10/11, Wi-Fi Direct, HotSoul custom DHCP, the HotSoul custom NAT engine, Npcap, administrator privileges and an **explicitly selected** upstream adapter. It never falls back to Windows ICS or Mobile Hotspot if validation, adapter pinning, DNS-listener checks or WFP enforcement setup fails.
+
+### Configure
+
+1. Turn sharing off and open **Network → Settings**.
+2. Select the upstream adapter explicitly (do not use **Automatic**).
+3. Choose **Corporate NAT** as the sharing mode.
+4. In **Corporate network**, fill in or review:
+   - Active Directory domain name.
+   - Primary/secondary corporate DNS servers.
+   - Domain controllers (comma-separated IPv4 addresses).
+   - Protected corporate networks in CIDR notation (comma-separated; private ranges, domain controllers, corporate DNS and additional internal destinations are always restricted).
+   - Administrator-approved internet-only DNS resolvers.
+   - Optional approved internal resources in CIDR notation. Use `10.10.20.0/24|443+445` to limit an approved resource to specific ports.
+   - New-device default (Internet only or Blocked), optional direct public DNS for corporate devices, and the required protection/fail-closed checks.
+5. **Suggest** inspects only the selected adapter's configured DNS servers, DNS connection suffix, IPv4 address/subnet, relevant routes and Windows domain-join name when available. It does not scan the network and it only fills fields for administrator review; nothing is enabled until you click **Save** and save the network settings.
+6. **Test** runs bounded checks against the configured corporate DNS servers and domain controllers (no network-wide scans). **Forget offline** removes saved corporate permissions for MAC addresses that are not currently connected.
+7. Start sharing. DHCP advertises the hotspot gateway as DNS, and the relay routes each device according to its access level.
+
+### Device access
+
+Each device has an **Access** selector in **Devices**:
+
+- **Internet only** (default for every new device): ordinary public IPv4 internet traffic through the selected upstream adapter. Corporate DNS/DCs, configured protected networks, private IPv4 networks, link-local destinations, the hotspot subnet, host management services and the upstream adapter's own address are denied.
+- **Corporate**: public internet access plus only approved corporate DNS (53), approved domain controllers and the Active Directory service matrix, and explicitly approved resources. It does **not** grant unrestricted corporate LAN access.
+- **Blocked**: the existing overriding device block. A blocked device cannot forward traffic; choosing Internet only or Corporate unblocks it again while preserving saved bandwidth caps, quotas and schedules.
+
+Permission changes are saved to `corporate.rules` (scoped to the current corporate domain) and applied immediately. Revoking access or blocking a device clears its active TCP and UDP flows. Bandwidth limits, schedules and quotas continue to use the existing `router.rules`/ICS controls. New devices never default to corporate access. Randomized or changed MAC addresses are treated as new devices and receive the default access level. Reconnecting with the same MAC restores its saved permission. The existing **Require approval** feature remains compatible and blocking remains a separate overriding state.
+
+The Active Directory service matrix for Corporate devices is DNS 53 TCP/UDP, Kerberos 88 TCP/UDP, Windows Time 123 UDP, RPC Endpoint Mapper 135 TCP, LDAP 389 TCP/UDP, SMB/SYSVOL 445 TCP, Kerberos password changes 464 TCP/UDP, LDAPS 636 TCP, Global Catalog 3268 TCP, Secure Global Catalog 3269 TCP, and configurable dynamic RPC (default 49152–65535 TCP). Review this against your organization's actual AD firewall configuration and enable only the services needed.
+
+### DNS and enforcement
+
+- The gateway relay handles UDP DNS and filters DNS/TCP queries. Corporate devices resolve through the configured corporate DNS servers. Internet-only devices use the administrator-approved internet resolver. Queries for the configured corporate domain (and subdomains) from internet-only devices are dropped before forwarding and never sent to public DNS. Only resolvers within the same policy are tried on failure; there is no cross-policy fallback, and malformed queries are dropped. No DNS cache is implemented, so there is no cache to leak between policies.
+- Internet-only devices cannot contact corporate DNS or domain controllers directly. Devices with manually configured DNS remain subject to the same destination policy.
+- Corporate NAT requires exclusive UDP and TCP 53 on the hotspot gateway; activation refuses to start if a competing listener is detected or if a protected network/approved resource overlaps the hotspot subnet.
+- Upstream sockets are checked against policy before they are opened and before existing TCP/UDP flows are reused. Active flows are removed on permission changes, configuration changes, lease expiry, IP reassignment and fail-closed transitions. Startup and automatic recovery use the same checks; the selected upstream adapter is pinned by GUID and is not replaced by another adapter if it disconnects.
+- A dynamic WFP guard blocks Windows IPv4/IPv6 kernel forwarding on the hotspot adapter (preventing ICS or `IpEnableRouter` bypasses), blocks inbound transport to local Windows services except the DHCP listener needed by WlanSvc, and blocks IPv6 transport/forwarding/advertisements on the hotspot interface. If the guard cannot be installed, Corporate NAT refuses to activate. The guard is removed when sharing stops.
+
+### Files and diagnostics
+
+Corporate settings use `%LOCALAPPDATA%\HotSoul\corporate.ini` and permissions use `%LOCALAPPDATA%\HotSoul\corporate.rules`. Both are written atomically; saved configuration is validated before activation. Corrupted or missing files never grant corporate access, and permissions from a different corporate profile are ignored. Existing `config.ini`, `router.rules` and `ics.rules` settings are preserved. No Active Directory passwords or credentials are stored.
+
+HotSoul treats every approved resource network as protected, including public IP ranges. Guests cannot reach these resources or use them as internet DNS resolvers. Corporate devices can use the configured ports and any separately authorized domain controller or DNS services. The gateway DNS relay accepts exactly one question per request.
+
+HotSoul saves corporate grants last. If a later write fails after a revocation, the device loses corporate access immediately. Check the device's access level and retry after resolving the save error.
+
+**Network → Diagnostics** shows the Windows filter installation status. DNS isolation and IPv6 protection remain unverified until tested from a connected client. **Test** binds DNS and domain controller probes to the selected upstream adapter. Domain discovery requires a matching SRV answer. A reachable controller does not confirm authentication. **Copy diagnostics** includes only status values and counts.
+
+### Limitations and required lab testing
+
+Automated tests cover the pure policy/config/DNS/diagnostics modules, simulated DHCP/TCP/UDP frames, local test sockets, persistence parsing and the desktop UI checks. They do **not** prove real Active Directory domain authentication, Group Policy refresh, SYSVOL access, or a physical Wi-Fi Direct + WFP hotspot. Before advertising enterprise suitability, validate the implementation in an authorized Windows AD lab with the organization's actual firewall rules.
+
+- MAC-based permissions are convenient device controls, not authenticated identity. MAC addresses can be spoofed; this is not 802.1X, device certificate or AD-based authentication.
+- Windows Wi-Fi Direct drivers may allow layer-2 peer traffic or ARP behavior that HotSoul does not arbitrate. HotSoul does not claim enterprise isolation against a malicious on-link peer.
+- The WFP guard and adapter pinning cover Windows kernel forwarding on the hotspot adapter while HotSoul is running. Clients can still use cellular/other networks, and a client with administrator privileges on the shared PC is outside the threat model. WFP filter interaction must be verified on the target Windows and Wi-Fi driver versions.
+- IPv6 is not forwarded by HotSoul; the WFP guard blocks IPv6 on the hotspot interface during Corporate NAT. If the guard cannot be installed, activation is refused.
+- The relay does not inspect DNS-over-HTTPS/TLS payloads; destination enforcement still blocks corporate ranges, DNS servers and domain controllers, and internal AD names are not published by public resolvers. Corporate devices' direct public DNS is off by default and configurable.
+- TCP DNS uses the configured resolver list with immediate connect failover only; UDP DNS retries additional resolvers within the same policy after a short timeout. There is no DNS cache.
+- Corporate settings are applied on start; saving them while sharing is disabled. Diagnostic checks are bounded and point-in-time.
 
 ## Optional startup and recovery
 

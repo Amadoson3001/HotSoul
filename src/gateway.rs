@@ -1,5 +1,9 @@
 //! IPv4 socket NAT. Only the private side needs Ethernet access.
 use crate::{
+    corporate::{
+        CorporateAccess, CorporateConfig, dns as corp_dns,
+        policy::{self, Decision, DeviceLevel, PolicyContext},
+    },
     lease::{Leases, Pool},
     nat::{Flow, Protocol},
 };
@@ -15,6 +19,7 @@ use std::{
     collections::HashMap,
     io::{self, Read, Write},
     net::{Ipv4Addr as Ip, Shutdown, SocketAddrV4 as Addr, TcpStream, UdpSocket},
+    sync::Arc,
     time::{Duration, Instant},
 };
 pub type Mac = [u8; 6];
@@ -182,7 +187,8 @@ pub struct Uplink {
     pub index: u32,
 }
 impl Uplink {
-    fn socket(&self, kind: Type) -> io::Result<Socket> {
+    /// Bind both the source IP and the Windows egress interface before use.
+    pub fn bound_socket(&self, kind: Type) -> io::Result<Socket> {
         if self.ip.is_unspecified() {
             return Err(io::ErrorKind::NotConnected.into());
         }
@@ -205,16 +211,137 @@ impl Uplink {
                 return Err(io::Error::last_os_error());
             }
         }
+        s.bind(&Addr::new(self.ip, 0).into())?;
+        Ok(s)
+    }
+    fn socket(&self, kind: Type) -> io::Result<Socket> {
+        let s = self.bound_socket(kind)?;
         if kind == Type::STREAM {
             s.set_tcp_nodelay(true)?;
         }
         // Winsock defaults (~64 KiB) stall high-bandwidth flows between polls.
         let _ = s.set_recv_buffer_size(OS_SOCKET_BUFFER);
         let _ = s.set_send_buffer_size(OS_SOCKET_BUFFER);
-        s.bind(&Addr::new(self.ip, 0).into())?;
         s.set_nonblocking(true)?;
         Ok(s)
     }
+}
+struct DnsStreamGuard {
+    config: Arc<CorporateConfig>,
+    access: CorporateAccess,
+    incoming: Vec<u8>,
+    outgoing: Vec<u8>,
+    outgoing_offset: usize,
+    blocked: bool,
+}
+impl DnsStreamGuard {
+    fn new(config: Arc<CorporateConfig>, access: CorporateAccess) -> Self {
+        Self {
+            config,
+            access,
+            incoming: Vec::new(),
+            outgoing: Vec::new(),
+            outgoing_offset: 0,
+            blocked: false,
+        }
+    }
+    fn flush(&mut self, wan: &mut TcpStream) -> io::Result<bool> {
+        while self.outgoing_offset < self.outgoing.len() {
+            let (n, status) = transfer(wan.write(&self.outgoing[self.outgoing_offset..]));
+            status?;
+            if n == 0 {
+                return Ok(false);
+            }
+            self.outgoing_offset += n;
+        }
+        self.outgoing.clear();
+        self.outgoing_offset = 0;
+        Ok(true)
+    }
+    fn pump(&mut self, s: &mut tcp::Socket, wan: &mut TcpStream) -> io::Result<()> {
+        if self.blocked {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "DNS policy denied",
+            ));
+        }
+        if !self.flush(wan)? {
+            return Ok(());
+        }
+        for _ in 0..2 {
+            if !s.can_recv() {
+                break;
+            }
+            let moved = s
+                .recv(|buf| {
+                    let take = buf.len().min(4096);
+                    if self.incoming.len() + take > 131_074 {
+                        self.blocked = true;
+                        return (0, 0);
+                    }
+                    self.incoming.extend_from_slice(&buf[..take]);
+                    (take, take)
+                })
+                .unwrap();
+            if self.blocked {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "DNS policy denied",
+                ));
+            }
+            if moved == 0 {
+                break;
+            }
+            loop {
+                if self.incoming.len() < 2 {
+                    break;
+                }
+                let len = u16::from_be_bytes([self.incoming[0], self.incoming[1]]) as usize;
+                if len == 0 {
+                    self.blocked = true;
+                    break;
+                }
+                if self.incoming.len() < 2 + len {
+                    break;
+                }
+                let allowed = corp_dns::tcp_message_allowed(
+                    &self.config,
+                    self.access,
+                    &self.incoming[2..2 + len],
+                );
+                if !allowed {
+                    self.blocked = true;
+                    break;
+                }
+                self.outgoing.extend_from_slice(&self.incoming[..2 + len]);
+                self.incoming.drain(..2 + len);
+            }
+            if self.blocked {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "DNS policy denied",
+                ));
+            }
+            if !self.flush(wan)? {
+                break;
+            }
+            if !self.outgoing.is_empty() {
+                break;
+            }
+        }
+        Ok(())
+    }
+}
+struct UdpRetry {
+    payload: Vec<u8>,
+    resolvers: Vec<Ip>,
+    next: usize,
+    next_at: Instant,
+}
+struct UdpFlow {
+    socket: UdpSocket,
+    last: Instant,
+    retry: Option<UdpRetry>,
 }
 struct Stream {
     handle: SocketHandle,
@@ -222,6 +349,7 @@ struct Stream {
     connected: bool,
     started: Instant,
     fin: bool,
+    dns_guard: Option<DnsStreamGuard>,
 }
 impl Stream {
     fn pump(
@@ -280,18 +408,22 @@ impl Stream {
             self.connected = true;
             stats.tcp_opened += 1;
         }
-        for _ in 0..2 {
-            if !s.can_recv() {
-                break;
-            }
-            let moved = s
-                .recv(|buf| {
-                    let (n, status) = transfer(self.wan.write(buf));
-                    (n, status.map(|_| n))
-                })
-                .unwrap()?;
-            if moved == 0 {
-                break;
+        if let Some(guard) = &mut self.dns_guard {
+            guard.pump(s, &mut self.wan)?;
+        } else {
+            for _ in 0..2 {
+                if !s.can_recv() {
+                    break;
+                }
+                let moved = s
+                    .recv(|buf| {
+                        let (n, status) = transfer(self.wan.write(buf));
+                        (n, status.map(|_| n))
+                    })
+                    .unwrap()?;
+                if moved == 0 {
+                    break;
+                }
             }
         }
         if matches!(s.state(), tcp::State::CloseWait | tcp::State::LastAck)
@@ -472,7 +604,10 @@ pub struct Gateway {
     previous_usage: FxHashMap<Mac, [u64; 2]>,
     approval: bool,
     clients: FxHashMap<Ip, Client>,
-    udp: FxHashMap<Flow, (UdpSocket, Instant)>,
+    corporate: Option<Arc<CorporateConfig>>,
+    corporate_required: bool,
+    corporate_access: FxHashMap<Mac, CorporateAccess>,
+    udp: FxHashMap<Flow, UdpFlow>,
     tcp: FxHashMap<Flow, Stream>,
     iface: Interface,
     link: Link,
@@ -483,6 +618,7 @@ pub struct Gateway {
     tcp_streak: u8,
     frames: Vec<Vec<u8>>,
     neighbor_requests: Vec<(Mac, Ip)>,
+    test_allow_loopback: bool,
     #[cfg(windows)]
     poll_fds: Vec<windows_sys::Win32::Networking::WinSock::WSAPOLLFD>,
 }
@@ -555,6 +691,9 @@ impl Gateway {
             previous_usage: FxHashMap::default(),
             approval: false,
             clients: FxHashMap::default(),
+            corporate: None,
+            corporate_required: false,
+            corporate_access: FxHashMap::default(),
             udp: FxHashMap::default(),
             tcp: FxHashMap::default(),
             iface,
@@ -566,6 +705,7 @@ impl Gateway {
             tcp_streak: 0,
             frames: vec![],
             neighbor_requests: vec![],
+            test_allow_loopback: false,
             #[cfg(windows)]
             poll_fds: vec![],
         }
@@ -582,10 +722,20 @@ impl Gateway {
     pub fn clients(&self) -> impl Iterator<Item = (Mac, Ip, i32)> + '_ {
         self.clients.iter().map(|(ip, c)| (c.mac, *ip, c.rate))
     }
-    pub fn client_info(&self) -> impl Iterator<Item = (Mac, Ip, i32, &str, u32, u32)> + '_ {
-        self.clients
-            .iter()
-            .map(|(ip, c)| (c.mac, *ip, c.rate, c.name.as_str(), c.rx_bps, c.tx_bps))
+    pub fn client_info(
+        &self,
+    ) -> impl Iterator<Item = (Mac, Ip, i32, &str, u32, u32, CorporateAccess)> + '_ {
+        self.clients.iter().map(|(ip, c)| {
+            (
+                c.mac,
+                *ip,
+                c.rate,
+                c.name.as_str(),
+                c.rx_bps,
+                c.tx_bps,
+                self.access_for(c.mac),
+            )
+        })
     }
     fn clear(&mut self, ip: Ip) {
         let octets = ip.octets();
@@ -607,8 +757,123 @@ impl Gateway {
             !drop_frame
         });
     }
+    fn clear_all_flows(&mut self) {
+        self.udp.clear();
+        for (_, stream) in self.tcp.drain() {
+            self.set.remove(stream.handle);
+        }
+    }
+    fn remove_flow(&mut self, key: &Flow) {
+        self.udp.remove(key);
+        if let Some(stream) = self.tcp.remove(key) {
+            self.set.remove(stream.handle);
+        }
+    }
     pub fn require_approval(&mut self, enabled: bool) {
         self.approval = enabled;
+    }
+    fn blocks_new_devices(&self) -> bool {
+        self.approval
+            || self
+                .corporate
+                .as_ref()
+                .is_some_and(|config| config.default_blocked)
+    }
+    pub fn configure_corporate(
+        &mut self,
+        config: CorporateConfig,
+    ) -> std::result::Result<(), String> {
+        config.validate()?;
+        self.corporate = Some(Arc::new(config));
+        self.corporate_required = true;
+        self.forward_dns = true;
+        self.clear_all_flows();
+        Ok(())
+    }
+    /// Enter fail-closed corporate state. No forwarded traffic is accepted
+    /// until a valid corporate configuration is installed.
+    #[cfg(test)]
+    pub fn configure_corporate_unchecked(&mut self, config: CorporateConfig) {
+        self.corporate = Some(Arc::new(config));
+        self.corporate_required = true;
+        self.forward_dns = true;
+        self.clear_all_flows();
+        self.test_allow_loopback = true;
+    }
+    pub fn fail_closed_corporate(&mut self) {
+        self.corporate = None;
+        self.corporate_required = true;
+        self.clear_all_flows();
+    }
+    pub fn corporate_configured(&self) -> bool {
+        self.corporate.is_some()
+    }
+    pub fn corporate_config(&self) -> Option<&CorporateConfig> {
+        self.corporate.as_deref()
+    }
+    fn access_for(&self, mac: Mac) -> CorporateAccess {
+        self.corporate_access
+            .get(&mac)
+            .copied()
+            .unwrap_or(CorporateAccess::InternetOnly)
+    }
+    pub fn access_for_mac(&self, mac: Mac) -> CorporateAccess {
+        self.access_for(mac)
+    }
+    pub fn restore_access(&mut self, mac: Mac, access: CorporateAccess) {
+        self.corporate_access.insert(mac, access);
+    }
+    pub fn set_access(&mut self, mac: Mac, ip: Ip, access: CorporateAccess) -> bool {
+        let Some(client) = self.clients.get(&ip) else {
+            return false;
+        };
+        if client.mac != mac {
+            return false;
+        }
+        if access == CorporateAccess::Corporate && self.corporate.is_none() {
+            return false;
+        }
+        self.corporate_access.insert(mac, access);
+        self.clear(ip);
+        true
+    }
+    pub fn remove_access(&mut self, mac: Mac) {
+        self.corporate_access.remove(&mac);
+        if let Some(ip) = self
+            .clients
+            .iter()
+            .find(|(_, c)| c.mac == mac)
+            .map(|(ip, _)| *ip)
+        {
+            self.clear(ip);
+        }
+    }
+    pub fn forget_offline_access(&mut self) -> Vec<Mac> {
+        let offline: Vec<Mac> = self
+            .corporate_access
+            .keys()
+            .copied()
+            .filter(|mac| !self.clients.values().any(|c| c.mac == *mac))
+            .collect();
+        for mac in &offline {
+            self.corporate_access.remove(mac);
+        }
+        offline
+    }
+    pub fn corporate_counts(&self) -> (usize, usize, usize) {
+        let mut corporate = 0;
+        let mut internet = 0;
+        let mut blocked = 0;
+        for client in self.clients.values() {
+            if client.rate < 0 {
+                blocked += 1;
+            } else if self.access_for(client.mac) == CorporateAccess::Corporate {
+                corporate += 1;
+            } else {
+                internet += 1;
+            }
+        }
+        (corporate, internet, blocked)
     }
     pub fn restore(&mut self, mac: Mac, rate: i32, limits: Limits) -> bool {
         if !limits.valid() || !(-1..=1000).contains(&rate) {
@@ -629,6 +894,7 @@ impl Gateway {
             .map(|c| (c.used, c.limits, c.paused()))
     }
     pub fn policy(&mut self, mac: Mac, ip: Ip, rate: i32) -> bool {
+        let retain_approval = self.blocks_new_devices();
         if !(-1..=1000).contains(&rate) {
             return false;
         }
@@ -638,7 +904,7 @@ impl Gateway {
         if c.mac != mac || (c.rate < 0 && rate > 0) {
             return false;
         }
-        if rate == 0 && !self.approval {
+        if rate == 0 && !retain_approval {
             self.policies.remove(&mac);
         } else {
             self.policies.insert(mac, rate);
@@ -674,7 +940,7 @@ impl Gateway {
                         .policies
                         .get(&mac)
                         .copied()
-                        .unwrap_or(if self.approval { -1 } else { 0 }),
+                        .unwrap_or_else(|| if self.blocks_new_devices() { -1 } else { 0 }),
                     limits,
                     scheduled: limits.available(utc_hour()),
                     buckets: Default::default(),
@@ -751,7 +1017,12 @@ impl Gateway {
         if b.get(28..34) != Some(&mac[..]) {
             return;
         }
-        let reply = self.leases.reply(b, self.gateway, self.pool);
+        let reply = if self.corporate.is_some() || self.corporate_required {
+            self.leases
+                .reply_with_dns(b, self.gateway, self.pool, self.gateway)
+        } else {
+            self.leases.reply(b, self.gateway, self.pool)
+        };
         if !self.leases.contains(mac) {
             self.remove(mac)
         }
@@ -881,18 +1152,17 @@ impl Gateway {
             None
         };
         self.learn_endpoint(mac, src);
-        let Some(c) = self.clients.get_mut(&src) else {
-            return;
-        };
-        if c.mac != mac
-            || c.expiry <= now
-            || b[..6] != self.mac
-            || ip.hop_limit() == 0
-            || c.rate < 0
-        {
+        let client_valid = self
+            .clients
+            .get(&src)
+            .is_some_and(|c| c.mac == mac && c.expiry > now && c.rate >= 0);
+        if !client_valid || b[..6] != self.mac || ip.hop_limit() == 0 {
             return;
         }
         if dst == self.gateway && ip.next_header() == IpProtocol::Icmp && data.first() == Some(&8) {
+            let Some(c) = self.clients.get_mut(&src) else {
+                return;
+            };
             if !c.admit(b.len(), now, 0) {
                 return;
             }
@@ -909,6 +1179,33 @@ impl Gateway {
             && dst == self.gateway
             && matches!(ip.next_header(), IpProtocol::Tcp | IpProtocol::Udp)
             && data.get(2..4) == Some(&[0, 53]);
+        let protocol = if udp.is_some() {
+            Some(Protocol::Udp)
+        } else if ip.next_header() == IpProtocol::Tcp && data.len() >= 4 {
+            Some(Protocol::Tcp)
+        } else {
+            None
+        };
+        let ports = if let Some(u) = &udp {
+            Some((u.src_port(), u.dst_port()))
+        } else if protocol == Some(Protocol::Tcp) {
+            Some((
+                u16::from_be_bytes([data[0], data[1]]),
+                u16::from_be_bytes([data[2], data[3]]),
+            ))
+        } else {
+            None
+        };
+        let flow_key = match (protocol, ports) {
+            (Some(protocol), Some((source_port, destination_port))) => Some(Flow {
+                protocol,
+                source: Addr::new(src, source_port),
+                destination: Addr::new(dst, destination_port),
+            }),
+            _ => None,
+        };
+        let corporate = self.corporate.clone();
+        let access = self.access_for(mac);
         if self.wan.ip.is_unspecified()
             || ip.hop_limit() < 2
             || (dst.octets()[..3] == self.gateway.octets()[..3] && !relay_dns)
@@ -919,50 +1216,153 @@ impl Gateway {
             || (dst == self.wan.ip || dst.is_loopback())
                 && !(cfg!(test) && self.wan.ip.is_loopback() && dst.is_loopback())
         {
+            if let Some(k) = flow_key {
+                self.remove_flow(&k);
+            }
             return;
         }
+        if self.corporate_required && corporate.is_none() && !relay_dns {
+            if let Some(k) = flow_key {
+                self.remove_flow(&k);
+            }
+            return;
+        }
+        let mut dns_resolvers: Option<Vec<Ip>> = None;
+        let mut dns_guard: Option<(Arc<CorporateConfig>, CorporateAccess)> = None;
+        if relay_dns {
+            if let Some(config) = &corporate {
+                match protocol {
+                    Some(Protocol::Udp) => {
+                        let payload = udp.as_ref().map(|u| u.payload()).unwrap_or(&[]);
+                        match corp_dns::resolve_query(config, access, payload) {
+                            Ok(list) => dns_resolvers = Some(list.to_vec()),
+                            Err(_) => {
+                                if let Some(k) = flow_key {
+                                    self.remove_flow(&k);
+                                }
+                                return;
+                            }
+                        }
+                    }
+                    Some(Protocol::Tcp) => match corp_dns::resolver_for(config, access) {
+                        Ok(list) => {
+                            dns_resolvers = Some(list.to_vec());
+                            dns_guard = Some((config.clone(), access));
+                        }
+                        Err(_) => {
+                            if let Some(k) = flow_key {
+                                self.remove_flow(&k);
+                            }
+                            return;
+                        }
+                    },
+                    _ => return,
+                }
+            } else if self.corporate_required {
+                if let Some(k) = flow_key {
+                    self.remove_flow(&k);
+                }
+                return;
+            } else {
+                dns_resolvers = Some(vec![self.pool.dns]);
+            }
+        } else if let Some(config) = &corporate {
+            let Some(context) = PolicyContext::new(self.gateway, self.wan.ip) else {
+                if let Some(k) = flow_key {
+                    self.remove_flow(&k);
+                }
+                return;
+            };
+            let Some(protocol) = protocol else {
+                // Non-TCP/UDP packets are never forwarded by the engine, but
+                // still deny them before any state is created.
+                return;
+            };
+            let Some((_, destination_port)) = ports else {
+                return;
+            };
+            let level = DeviceLevel::from((false, access));
+            let allowed = matches!(
+                policy::evaluate(config, &context, level, protocol, dst, destination_port),
+                Decision::Allow
+            ) || (cfg!(test)
+                && self.test_allow_loopback
+                && level == DeviceLevel::Corporate
+                && dst.is_loopback());
+            if !allowed {
+                if let Some(k) = flow_key {
+                    self.remove_flow(&k);
+                }
+                return;
+            }
+        }
+        let Some(c) = self.clients.get_mut(&src) else {
+            return;
+        };
         if !c.admit(b.len(), now, 0) {
             return;
         }
         c.window_rx += b.len() as u64;
-        let upstream = |dest: Addr| {
-            if relay_dns {
-                Addr::new(self.pool.dns, 53)
-            } else {
-                dest
-            }
-        };
-        let flow = |protocol, a, b| Flow {
-            protocol,
-            source: Addr::new(src, a),
-            destination: Addr::new(dst, b),
-        };
         if let Some(u) = udp {
-            let k = flow(Protocol::Udp, u.src_port(), u.dst_port());
-            if let Some((s, t)) = self.udp.get_mut(&k) {
-                if s.send(u.payload()).is_ok() {
+            let Some(k) = flow_key else { return };
+            let resolvers = dns_resolvers.unwrap_or_else(|| vec![dst]);
+            let retry_payload = (relay_dns && resolvers.len() > 1).then(|| u.payload().to_vec());
+            if let Some(flow) = self.udp.get_mut(&k) {
+                if flow.socket.send(u.payload()).is_ok() {
                     self.stats.udp_sent += 1;
-                    *t = now;
+                    flow.last = now;
+                    if let Some(payload) = retry_payload {
+                        flow.retry = Some(UdpRetry {
+                            payload,
+                            resolvers: resolvers.clone(),
+                            next: 1,
+                            next_at: now + Duration::from_millis(700),
+                        });
+                    }
+                } else {
+                    self.udp.remove(&k);
                 }
             } else if self.udp.len() < 1024 {
-                let Ok(s) = self.wan.socket(Type::DGRAM) else {
-                    return;
-                };
-                if s.connect(&upstream(k.destination).into()).is_err() {
-                    return;
+                let mut created = None;
+                for (index, resolver) in resolvers.iter().enumerate() {
+                    let target = if relay_dns {
+                        Addr::new(*resolver, 53)
+                    } else {
+                        Addr::new(*resolver, u.dst_port())
+                    };
+                    let Ok(s) = self.wan.socket(Type::DGRAM) else {
+                        continue;
+                    };
+                    if s.connect(&target.into()).is_err() {
+                        continue;
+                    }
+                    let sock: UdpSocket = s.into();
+                    if sock.send(u.payload()).is_ok() {
+                        self.stats.udp_sent += 1;
+                        let retry = retry_payload.clone().map(|payload| UdpRetry {
+                            payload,
+                            resolvers: resolvers.clone(),
+                            next: index + 1,
+                            next_at: now + Duration::from_millis(700),
+                        });
+                        created = Some(UdpFlow {
+                            socket: sock,
+                            last: now,
+                            retry,
+                        });
+                        break;
+                    }
                 }
-                let sock: UdpSocket = s.into();
-                if sock.send(u.payload()).is_ok() {
-                    self.stats.udp_sent += 1;
-                    self.udp.insert(k, (sock, now));
+                if let Some(flow) = created {
+                    self.udp.insert(k, flow);
                 }
             }
         } else if ip.next_header() == IpProtocol::Tcp {
             let Ok(t) = TcpPacket::new_checked(data) else {
                 return;
             };
-            let k = flow(Protocol::Tcp, t.src_port(), t.dst_port());
-            if !self.tcp.contains_key(&k) {
+            let Some(flow_key) = flow_key else { return };
+            if !self.tcp.contains_key(&flow_key) {
                 if !t.syn()
                     || t.ack()
                     || t.rst()
@@ -974,27 +1374,45 @@ impl Gateway {
                 {
                     return;
                 }
-                let Ok(s) = self.wan.socket(Type::STREAM) else {
-                    return;
-                };
-                if let Err(e) = s.connect(&upstream(k.destination).into())
-                    && !matches!(e.raw_os_error(), Some(10035 | 115 | 36))
-                {
-                    return;
+                let resolvers = dns_resolvers.unwrap_or_else(|| vec![dst]);
+                let mut wan = None;
+                for resolver in resolvers {
+                    let target = if relay_dns {
+                        Addr::new(resolver, 53)
+                    } else {
+                        Addr::new(resolver, t.dst_port())
+                    };
+                    let Ok(s) = self.wan.socket(Type::STREAM) else {
+                        continue;
+                    };
+                    match s.connect(&target.into()) {
+                        Ok(()) => {
+                            wan = Some(s);
+                            break;
+                        }
+                        Err(e) if matches!(e.raw_os_error(), Some(10035 | 115 | 36)) => {
+                            wan = Some(s);
+                            break;
+                        }
+                        Err(_) => continue,
+                    }
                 }
-
+                let Some(s) = wan else { return };
                 let mut local = endpoint();
                 if local.listen((dst, t.dst_port())).is_err() {
                     return;
                 }
+                let dns_guard =
+                    dns_guard.map(|(config, access)| DnsStreamGuard::new(config, access));
                 self.tcp.insert(
-                    k,
+                    flow_key,
                     Stream {
                         handle: self.set.add(local),
                         wan: s.into(),
                         started: now,
                         connected: false,
                         fin: false,
+                        dns_guard,
                     },
                 );
             }
@@ -1185,12 +1603,36 @@ impl Gateway {
         }
         if !self.udp.is_empty() {
             let mut buf = [0; 1473];
-            self.udp.retain(|k, (s, t)| {
+            let wan = self.wan;
+            self.udp.retain(|k, flow| {
+                if let Some(retry) = flow.retry.as_mut()
+                    && now >= retry.next_at
+                {
+                    if retry.next < retry.resolvers.len() {
+                        let target = retry.resolvers[retry.next];
+                        retry.next += 1;
+                        retry.next_at = now + Duration::from_millis(700);
+                        if let Ok(s) = wan.socket(Type::DGRAM)
+                            && s.connect(&Addr::new(target, 53).into()).is_ok()
+                        {
+                            let sock: UdpSocket = s.into();
+                            if sock.send(&retry.payload).is_ok() {
+                                flow.socket = sock;
+                                flow.last = now;
+                            }
+                        }
+                    } else if now.saturating_duration_since(flow.last) > Duration::from_secs(5) {
+                        return false;
+                    }
+                }
                 for _ in 0..budget.saturating_sub(self.link.output.len()).min(24) {
-                    let Ok(n) = s.recv(&mut buf) else { break };
+                    let Ok(n) = flow.socket.recv(&mut buf) else {
+                        break;
+                    };
                     if n <= 1472 {
                         self.stats.udp_replies += 1;
-                        *t = now;
+                        flow.last = now;
+                        flow.retry = None;
                         self.last_udp_reply = Some(now);
                         self.link.output.push(datagram_frame(
                             k.destination,
@@ -1200,7 +1642,7 @@ impl Gateway {
                         ));
                     }
                 }
-                now.saturating_duration_since(*t) < Duration::from_secs(120)
+                now.saturating_duration_since(flow.last) < Duration::from_secs(120)
             });
         }
         for mut frame in self.link.output.drain(..) {
@@ -1707,6 +2149,257 @@ mod tests {
             "TCP roundtrip failed {:?}",
             set.get::<tcp::Socket>(h).state()
         )
+    }
+
+    fn corporate_config() -> CorporateConfig {
+        CorporateConfig {
+            domain: "corp.example.com".into(),
+            dns_servers: vec![Ip::new(10, 10, 0, 10), Ip::new(10, 10, 0, 11)],
+            domain_controllers: vec![Ip::new(10, 10, 0, 10), Ip::new(10, 10, 0, 11)],
+            protected_networks: vec!["10.10.0.0/16".parse().unwrap()],
+            internet_dns: vec![Ip::new(1, 1, 1, 1)],
+            approved_resources: vec!["10.10.30.0/24".parse().unwrap()],
+            ..Default::default()
+        }
+    }
+    fn dns_query(name: &str) -> Vec<u8> {
+        let mut q = vec![0x12, 0x34, 0x01, 0x00, 0, 1, 0, 0, 0, 0, 0, 0];
+        for label in name.split('.') {
+            q.push(label.len() as u8);
+            q.extend_from_slice(label.as_bytes());
+        }
+        q.push(0);
+        q.extend_from_slice(&1u16.to_be_bytes());
+        q.extend_from_slice(&1u16.to_be_bytes());
+        q
+    }
+    fn udp_frame(client: Ip, port: u16, dst: Ip, dst_port: u16, payload: &[u8]) -> Vec<u8> {
+        ethernet(
+            AP,
+            PHONE,
+            0x800,
+            &datagram(Addr::new(client, port), Addr::new(dst, dst_port), payload),
+        )
+    }
+    fn set_phone_access(g: &mut Gateway, access: CorporateAccess) -> bool {
+        g.set_access(PHONE, IP, access)
+    }
+    #[test]
+    fn corporate_policy_blocks_unapproved_destinations_and_dhcp_advertises_gateway_dns() {
+        let mut g = Gateway::new(
+            AP,
+            Uplink {
+                ip: Ip::LOCALHOST,
+                index: 0,
+            },
+            Pool::parse("10", "20", "1", "1.1.1.1").unwrap(),
+        );
+        g.configure_corporate(corporate_config()).unwrap();
+        // Corporate DHCP advertises the controlled gateway DNS relay.
+        let mut d = vec![0; 236];
+        d[..3].copy_from_slice(&[1, 1, 6]);
+        d[28..34].copy_from_slice(&PHONE);
+        d.extend([99, 130, 83, 99, 53, 1, 1, 255]);
+        g.dhcp(PHONE, &d);
+        let offer = g.tick().remove(0);
+        assert!(
+            offer[42..]
+                .windows(6)
+                .any(|w| w == [6, 4, 192, 168, 213, 1])
+        );
+        d[242] = 3;
+        d.pop();
+        d.extend([50, 4]);
+        d.extend(IP.octets());
+        d.push(255);
+        g.dhcp(PHONE, &d);
+        let _ = g.tick();
+        assert_eq!(g.clients().count(), 1);
+        assert_eq!(g.access_for_mac(PHONE), CorporateAccess::InternetOnly);
+        // Default (Internet only) cannot reach corporate DNS/DC, a file share,
+        // private addresses, host management or loopback.
+        for (dst, port) in [
+            (Ip::new(10, 10, 0, 10), 53),
+            (Ip::new(10, 10, 0, 11), 389),
+            (Ip::new(10, 10, 10, 5), 445),
+            (Ip::new(192, 168, 1, 5), 445),
+            (GW, 3389),
+            (Ip::LOCALHOST, 80),
+        ] {
+            g.input(&udp_frame(IP, 40000 + port % 1000, dst, port, b"x"));
+        }
+        assert_eq!(g.stats.udp_sent, 0);
+        assert!(g.udp.is_empty());
+        // Granting corporate access permits approved destinations (policy
+        // address tests are covered separately) while an unapproved internal
+        // server and non-AD DC service remain blocked.
+        assert!(set_phone_access(&mut g, CorporateAccess::Corporate));
+        g.test_allow_loopback = true;
+        let echo = UdpSocket::bind((Ip::LOCALHOST, 0)).unwrap();
+        let echo_port = echo.local_addr().unwrap().port();
+        g.input(&udp_frame(IP, 41001, Ip::LOCALHOST, echo_port, b"allowed"));
+        assert_eq!(g.stats.udp_sent, 1);
+        g.input(&udp_frame(IP, 41004, Ip::new(10, 10, 50, 5), 445, b"x"));
+        g.input(&udp_frame(IP, 41005, Ip::new(10, 10, 0, 11), 3389, b"x"));
+        g.input(&udp_frame(IP, 41006, Ip::new(10, 10, 0, 11), 80, b"x"));
+        assert_eq!(
+            g.stats.udp_sent, 1,
+            "unapproved corporate traffic must be denied"
+        );
+        // Revoking corporate access immediately removes existing flows.
+        assert!(set_phone_access(&mut g, CorporateAccess::InternetOnly));
+        assert!(g.udp.is_empty() && g.tcp.is_empty());
+        g.input(&udp_frame(IP, 41007, Ip::LOCALHOST, echo_port, b"revoked"));
+        assert_eq!(g.stats.udp_sent, 1);
+    }
+
+    #[test]
+    fn corporate_dns_relay_selects_resolver_by_policy_and_drops_guest_corporate_queries() {
+        let mut g = router();
+        let mut config = corporate_config();
+        // Loopback resolvers are used only by this offline policy test.
+        config.dns_servers = vec![Ip::new(127, 0, 0, 2)];
+        config.domain_controllers = vec![Ip::new(127, 0, 0, 2)];
+        config.internet_dns = vec![Ip::new(127, 0, 0, 3)];
+        g.configure_corporate_unchecked(config);
+        // Guest query for a protected corporate name is dropped at the relay.
+        let protected = dns_query("dc01.corp.example.com");
+        g.input(&udp_frame(IP, 42001, GW, 53, &protected));
+        assert_eq!(g.stats.udp_sent, 0);
+        assert!(g.udp.is_empty());
+        // Guest public query goes only to internet DNS.
+        let public = dns_query("www.example.org");
+        g.input(&udp_frame(IP, 42002, GW, 53, &public));
+        assert_eq!(g.stats.udp_sent, 1);
+        let peer = g.udp.values().next().unwrap().socket.peer_addr().unwrap();
+        assert_eq!(peer, Addr::new(Ip::new(127, 0, 0, 3), 53).into());
+        assert!(set_phone_access(&mut g, CorporateAccess::Corporate));
+        assert!(g.udp.is_empty(), "permission change clears old relay flows");
+        // Corporate device uses corporate DNS for protected and public names.
+        g.input(&udp_frame(IP, 42003, GW, 53, &protected));
+        assert_eq!(g.stats.udp_sent, 2);
+        let peer = g.udp.values().next().unwrap().socket.peer_addr().unwrap();
+        assert_eq!(peer, Addr::new(Ip::new(127, 0, 0, 2), 53).into());
+        g.input(&udp_frame(IP, 42004, GW, 53, &public));
+        assert_eq!(g.stats.udp_sent, 3);
+        let peers: Vec<_> = g
+            .udp
+            .values()
+            .map(|flow| flow.socket.peer_addr().unwrap())
+            .collect();
+        assert!(
+            peers
+                .iter()
+                .all(|peer| *peer == Addr::new(Ip::new(127, 0, 0, 2), 53).into())
+        );
+    }
+
+    #[test]
+    fn unlimited_approval_survives_reconnect_with_either_blocking_default() {
+        for (approval, default_blocked) in [(false, true), (true, false), (true, true)] {
+            let mut g = router();
+            g.require_approval(approval);
+            let mut config = corporate_config();
+            config.default_blocked = default_blocked;
+            g.configure_corporate(config).unwrap();
+            let reconnect = |g: &mut Gateway, mac| {
+                g.remove(PHONE);
+                let now = Instant::now();
+                g.register(mac, IP, String::new(), now, now + Duration::from_secs(60));
+                g.clients[&IP].rate
+            };
+            assert_eq!(reconnect(&mut g, PHONE), -1);
+            assert!(g.policy(PHONE, IP, 0));
+            assert_eq!(reconnect(&mut g, PHONE), 0);
+            assert_eq!(reconnect(&mut g, [2, 9, 9, 9, 9, 9]), -1);
+        }
+    }
+
+    #[test]
+    fn corporate_permissions_survive_same_mac_and_reset_on_new_mac_or_invalid_config() {
+        let mut g = router();
+        g.configure_corporate(corporate_config()).unwrap();
+        assert!(g.set_access(PHONE, IP, CorporateAccess::Corporate));
+        g.remove(PHONE);
+        g.register(
+            PHONE,
+            IP,
+            String::new(),
+            Instant::now(),
+            Instant::now() + Duration::from_secs(60),
+        );
+        assert_eq!(g.access_for_mac(PHONE), CorporateAccess::Corporate);
+        // A different MAC receiving the same IP never inherits authorization.
+        let other = [2, 9, 9, 9, 9, 9];
+        g.register(
+            other,
+            IP,
+            String::new(),
+            Instant::now(),
+            Instant::now() + Duration::from_secs(60),
+        );
+        assert_eq!(g.access_for_mac(other), CorporateAccess::InternetOnly);
+        // Invalid configuration is rejected; fail-closed blocks forwarding.
+        let mut invalid = corporate_config();
+        invalid.domain = "not a domain".into();
+        assert!(g.configure_corporate(invalid).is_err());
+        g.fail_closed_corporate();
+        let echo = UdpSocket::bind((Ip::LOCALHOST, 0)).unwrap();
+        g.input(&udp_frame(
+            IP,
+            43001,
+            Ip::LOCALHOST,
+            echo.local_addr().unwrap().port(),
+            b"blocked",
+        ));
+        assert_eq!(g.stats.udp_sent, 0);
+    }
+
+    #[test]
+    fn corporate_access_allows_flow_and_revocation_clears_udp_and_tcp() {
+        let mut g = router();
+        g.configure_corporate_unchecked(corporate_config());
+        assert!(g.set_access(PHONE, IP, CorporateAccess::Corporate));
+        let echo = UdpSocket::bind((Ip::LOCALHOST, 0)).unwrap();
+        g.input(&udp_frame(
+            IP,
+            44001,
+            Ip::LOCALHOST,
+            echo.local_addr().unwrap().port(),
+            b"allowed",
+        ));
+        assert_eq!(g.stats.udp_sent, 1);
+        assert_eq!(g.udp.len(), 1);
+        // Add an active TCP flow and verify revocation clears both protocols.
+        let listener = std::net::TcpListener::bind((Ip::LOCALHOST, 0)).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let (mut iface, mut link) = stack(IP, GW);
+        let mut set = SocketSet::new(vec![]);
+        let mut client = endpoint();
+        client
+            .connect(
+                iface.context(),
+                (Ip::LOCALHOST, listener.local_addr().unwrap().port()),
+                23456,
+            )
+            .unwrap();
+        set.add(client);
+        for _ in 0..300 {
+            iface.poll(Tick::ZERO, &mut link, &mut set);
+            for mut packet in link.output.drain(..) {
+                fill_ethernet(&mut packet, AP, PHONE, 0x0800);
+                g.input(&packet);
+            }
+            if !g.tcp.is_empty() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!(g.tcp.len(), 1);
+        // Local loopback only bypasses corporate policy in this test helper;
+        // regular policy denies host loopback (covered by policy unit tests).
+        assert!(g.set_access(PHONE, IP, CorporateAccess::InternetOnly));
+        assert!(g.udp.is_empty() && g.tcp.is_empty());
     }
 
     #[test]

@@ -108,17 +108,21 @@ pub enum Command {
     Approval(bool),
     Quit,
     Refresh,
-    Start(String, Option<super::dhcp::Pool>, i32, bool, bool),
+    Start(String, Option<super::dhcp::Pool>, i32, bool, bool, bool),
     Power(bool),
     Save(String, String, i32, bool, bool),
     StopHoldingBand(i32),
     Policy(String, String, i32, Option<hotsoul_core::gateway::Limits>),
+    Access(String, String, i32),
+    ForgetOffline,
+    TestCorporate(String),
 }
 #[derive(Clone, PartialEq, Debug)]
 pub struct Device {
     pub mac: String,
     pub ip: String,
     pub rate: i32,
+    pub access: i32,
     pub name: String,
     pub speed: String,
     pub usage: String,
@@ -174,6 +178,10 @@ pub struct Snapshot {
     pub pass: String,
     pub band: i32,
     pub devices: Vec<Device>,
+    pub corporate_running: bool,
+    pub corporate_enforced: bool,
+    pub corporate_counts: (usize, usize, usize),
+    pub corporate_diag: Option<hotsoul_core::corporate::CorporateDiagnosticReport>,
 }
 pub struct Engine {
     manager: Manager,
@@ -184,6 +192,7 @@ pub struct Engine {
     direct: Option<super::direct::Direct>,
     saved_ics: Option<super::policies::Rules>,
     rules: HashMap<String, (Ipv4Addr, i32, Rule)>,
+    last_corporate_diag: Option<hotsoul_core::corporate::CorporateDiagnosticReport>,
 }
 impl Engine {
     pub fn connect() -> Result<Self> {
@@ -214,6 +223,7 @@ impl Engine {
             direct: None,
             saved_ics: None,
             rules: HashMap::new(),
+            last_corporate_diag: None,
         })
     }
     pub fn read(&mut self) -> Result<Snapshot> {
@@ -297,6 +307,7 @@ impl Engine {
                     mac,
                     ip: addr.map(|x| x.to_string()).unwrap_or_default(),
                     rate,
+                    access: if rate < 0 { 2 } else { 0 },
                     name: host_name,
                     speed: String::new(),
                     usage: Default::default(),
@@ -408,6 +419,15 @@ impl Engine {
         } else {
             Default::default()
         };
+        let (corporate_running, corporate_enforced, corporate_counts) = server
+            .map(|s| {
+                (
+                    s.corporate_running(),
+                    s.corporate_enforced(),
+                    s.corporate_counts(),
+                )
+            })
+            .unwrap_or((false, false, (0, 0, 0)));
         Ok(Snapshot {
             lan,
             dhcp: if !on {
@@ -427,15 +447,30 @@ impl Engine {
             pass,
             band,
             devices,
+            corporate_running,
+            corporate_enforced,
+            corporate_counts,
+            corporate_diag: self.last_corporate_diag.clone(),
         })
     }
     pub fn apply(&mut self, cmd: Command) -> Result<()> {
         self.apply_pinned(cmd, None)
     }
     fn apply_pinned(&mut self, cmd: Command, expected: Option<GUID>) -> Result<()> {
+        if matches!(
+            cmd,
+            Command::Start(..)
+                | Command::Power(_)
+                | Command::StopHoldingBand(_)
+                | Command::TestCorporate(_)
+        ) {
+            self.last_corporate_diag = None;
+        }
         let m = &self.manager;
-        if matches!(cmd, Command::Start(_, None, _, _, _) | Command::Power(true))
-            && super::adapter::restricted()
+        if matches!(
+            cmd,
+            Command::Start(_, None, _, _, _, _) | Command::Power(true)
+        ) && super::adapter::restricted()
         {
             return Err("Windows ICS restricted by policy.".into());
         }
@@ -450,7 +485,7 @@ impl Engine {
             }
             Command::Repair => return Err("No active Wi-Fi Direct session.".into()),
             Command::Quit | Command::Refresh => return Ok(()),
-            Command::Start(choice, pool, requested, mobile, windows_dhcp) => {
+            Command::Start(choice, pool, requested, mobile, windows_dhcp, corporate_requested) => {
                 if self.direct.is_some() {
                     return Err("Turn off sharing first.".into());
                 }
@@ -464,6 +499,39 @@ impl Engine {
                     return Err("Open Network for admin access.".into());
                 }
                 let explicit = !choice.is_empty() && choice != "Automatic";
+                let corporate_config = if corporate_requested {
+                    if mobile {
+                        return Err("Corporate NAT requires Wi-Fi Direct.".into());
+                    }
+                    if pool.is_none() {
+                        return Err("Corporate NAT requires HotSoul router.".into());
+                    }
+                    if windows_dhcp {
+                        return Err("Corporate NAT requires HotSoul DHCP.".into());
+                    }
+                    if !explicit {
+                        return Err(
+                            "Corporate NAT requires an explicitly selected upstream adapter."
+                                .into(),
+                        );
+                    }
+                    if !super::port::installed() {
+                        return Err("Corporate NAT requires Npcap.".into());
+                    }
+                    let config = hotsoul_core::corporate::CorporateConfig::load().map_err(
+                        |error| -> Box<dyn std::error::Error> {
+                            format!("Corporate configuration invalid: {error}").into()
+                        },
+                    )?;
+                    config
+                        .validate()
+                        .map_err(|error| -> Box<dyn std::error::Error> {
+                            format!("Corporate configuration invalid: {error}").into()
+                        })?;
+                    Some(config)
+                } else {
+                    None
+                };
                 let vpn_only = std::env::args().any(|a| a == "--vpn-only");
                 if vpn_only && (!explicit || mobile || pool.is_none()) {
                     return Err("VPN only requires HotSoul router and a specific VPN.".into());
@@ -583,6 +651,7 @@ impl Engine {
                                 pool,
                                 windows_dhcp,
                                 resolved_source,
+                                corporate_config.clone(),
                             )?
                         } else {
                             super::direct::Direct::start(
@@ -602,6 +671,7 @@ impl Engine {
                             pool,
                             windows_dhcp,
                             resolved_source,
+                            corporate_config.clone(),
                         )?
                     };
                     if !ap.active() {
@@ -639,6 +709,7 @@ impl Engine {
                         pool,
                         windows_dhcp,
                         resolved_source,
+                        corporate_config.clone(),
                     )?
                 } else {
                     super::direct::Direct::start(source, ssid_h, pass_h, explicit, resolved_source)?
@@ -799,6 +870,58 @@ impl Engine {
                 self.saved_ics = Some(saved);
                 self.rules.insert(mac, (addr, rate, rule));
             }
+            Command::Access(mac, ip, access) => {
+                if let Some(server) = self.direct.as_ref().and_then(|ap| ap.server.as_ref()) {
+                    return server.set_device_access(mac, ip, access);
+                }
+                if access == 1 {
+                    return Err("Corporate access requires Corporate NAT.".into());
+                }
+                let rate = if access == 2 { -1 } else { 0 };
+                return self.apply(Command::Policy(mac, ip, rate, None));
+            }
+            Command::ForgetOffline => {
+                if let Some(server) = self.direct.as_ref().and_then(|ap| ap.server.as_ref()) {
+                    server.forget_offline_corporate()?;
+                } else {
+                    let config = hotsoul_core::corporate::CorporateConfig::load()
+                        .map_err(|error| -> Box<dyn std::error::Error> { error.into() })?;
+                    let mut rules = super::policies::CorporateRules::load(&config.domain)
+                        .unwrap_or_else(|_| super::policies::CorporateRules {
+                            profile: config.domain.clone(),
+                            entries: Default::default(),
+                        });
+                    rules.forget_offline(&std::collections::HashSet::new());
+                    rules.save()?;
+                }
+            }
+            Command::TestCorporate(choice) => {
+                let config = hotsoul_core::corporate::CorporateConfig::load()
+                    .map_err(|error| -> Box<dyn std::error::Error> { error.into() })?;
+                config
+                    .validate()
+                    .map_err(|error| -> Box<dyn std::error::Error> { error.into() })?;
+                let source = super::adapter::sources()
+                    .into_iter()
+                    .find(|source| {
+                        source.name == choice && !choice.is_empty() && choice != "Automatic"
+                    })
+                    .ok_or("Select an available upstream adapter before testing Corporate NAT.")?;
+                let (gateway, active, enforced, counts) =
+                    match self.direct.as_ref().and_then(|ap| ap.server.as_ref()) {
+                        Some(server) => (
+                            Some(server.gateway),
+                            server.corporate_running(),
+                            server.corporate_enforced(),
+                            server.corporate_counts(),
+                        ),
+                        None => (None, false, false, (0, 0, 0)),
+                    };
+                let report = super::corporate_diag::check(
+                    &config, &source, gateway, active, enforced, counts,
+                );
+                self.last_corporate_diag = Some(report);
+            }
         }
         Ok(())
     }
@@ -838,7 +961,7 @@ pub fn router_check(warp: bool) -> Result<()> {
         let pool = super::dhcp::Pool::parse(&cfg.first, &cfg.last, &cfg.hours, &cfg.dns)?;
         writeln!(log, "starting kind={kind:?} source_index={}", source.index)?;
         engine.apply_pinned(
-            Command::Start(source.name.clone(), Some(pool), 0, false, false),
+            Command::Start(source.name.clone(), Some(pool), 0, false, false, false),
             Some(source.id),
         )?;
         let mut outcome = Ok(());
@@ -985,8 +1108,8 @@ pub fn bind(
                 };
                 args.push_str(&format!(" --source-id={:?}", source.id));
             }
-            if u.get_custom() {
-                let win_dhcp = u.get_windows_dhcp();
+            if u.get_custom() || u.get_corporate() {
+                let win_dhcp = u.get_windows_dhcp() && !u.get_corporate();
                 let parsed = if win_dhcp {
                     super::dhcp::Pool::parse("100", "180", "12", &u.get_dns())
                 } else {
@@ -1008,6 +1131,12 @@ pub fn bind(
                 if win_dhcp {
                     args.push_str(" --windows-dhcp");
                 }
+            }
+            if u.get_corporate() {
+                args.push_str(" --corporate");
+            }
+            if let Some(directory) = crate::config::Config::names_path().parent() {
+                args.push_str(&format!(" --data-dir=\"{}\"", directory.display()));
             }
             let params: Vec<u16> = args.trim().encode_utf16().chain(Some(0)).collect();
             let result = unsafe {
@@ -1037,6 +1166,12 @@ pub fn bind(
         }
         if arg == "--windows-dhcp" {
             ui.set_windows_dhcp(true);
+        }
+        if arg == "--corporate" {
+            ui.set_corporate(true);
+            ui.set_custom(true);
+            ui.set_mobile(false);
+            ui.set_windows_dhcp(false);
         }
         if let Some(n) = arg
             .strip_prefix("--direct-band=")
@@ -1083,7 +1218,11 @@ pub fn bind(
             if ui.get_busy() {
                 return;
             }
-            if matches!(cmd, Command::Policy(..)) && !ui.get_admin() {
+            if matches!(
+                cmd,
+                Command::Policy(..) | Command::Access(..) | Command::ForgetOffline
+            ) && !ui.get_admin()
+            {
                 ui.set_note("Use Run as administrator for rules.".into());
                 return;
             }
@@ -1092,11 +1231,13 @@ pub fn bind(
                 Command::Repair => (1, "Restarting Wi-Fi Direct..."),
                 Command::Refresh => (0, "Checking Windows hotspot…"),
                 Command::Power(false) | Command::StopHoldingBand(_) => (2, "Stopping hotspot…"),
-                Command::Start(_, _, _, true, _) => (1, "Starting Mobile Hotspot…"),
-                Command::Start(_, _, 3, _, _) => (1, "Checking compatible channels…"),
-                Command::Start(_, _, 0, _, _) => (1, "Starting Wi-Fi Direct…"),
+                Command::Start(_, _, _, true, _, _) => (1, "Starting Mobile Hotspot…"),
+                Command::Start(_, _, 3, _, _, _) => (1, "Checking compatible channels…"),
+                Command::Start(_, _, 0, _, _, _) => (1, "Starting Wi-Fi Direct…"),
                 Command::Start(..) => (1, "Preparing the Wi-Fi adapter…"),
                 Command::Save(..) => (0, "Saving hotspot settings…"),
+                Command::TestCorporate(_) => (0, "Testing corporate connectivity…"),
+                Command::ForgetOffline => (0, "Clearing offline permissions…"),
                 _ => (0, "Applying device policy…"),
             };
             CANCEL_START.store(false, Ordering::Release);
@@ -1159,6 +1300,7 @@ pub fn bind(
             u.get_target_band(),
             u.get_mobile(),
             win_dhcp,
+            u.get_corporate(),
         ))
     });
     let save = handler();
@@ -1189,6 +1331,24 @@ pub fn bind(
     let policy = handler();
     ui.on_policy(move |mac, ip, rate| {
         policy(Command::Policy(mac.to_string(), ip.to_string(), rate, None))
+    });
+    let access = handler();
+    ui.on_device_access(move |mac, ip, level| {
+        access(Command::Access(mac.to_string(), ip.to_string(), level))
+    });
+    let forget = handler();
+    ui.on_forget_offline(move || forget(Command::ForgetOffline));
+    let test_corporate = handler();
+    let test_ui = ui.as_weak();
+    ui.on_test_corporate(move || {
+        if let Some(u) = test_ui.upgrade() {
+            let choice = if u.get_page() == 3 && u.get_network_settings() {
+                u.get_draft_choice().to_string()
+            } else {
+                u.get_choice().to_string()
+            };
+            test_corporate(Command::TestCorporate(choice));
+        }
     });
     let weak = ui.as_weak();
     let startup = std::env::args()
@@ -1221,6 +1381,7 @@ pub fn bind(
                 ui.get_target_band(),
                 ui.get_mobile(),
                 win_dhcp,
+                ui.get_corporate(),
             ))
         })
         .flatten();
@@ -1282,6 +1443,10 @@ pub fn bind(
             band: i32,
             ready: bool,
             clients: Vec<Device>,
+            corp_running: bool,
+            corp_enforced: bool,
+            corp_counts: (usize, usize, usize),
+            corp_diag: Option<hotsoul_core::corporate::CorporateDiagnosticReport>,
         }
         let mut last_ui: Option<LastUiState> = None;
         let mut session_log = std::env::args()
@@ -1323,6 +1488,7 @@ pub fn bind(
                 Some(Command::Save(_, _, n, mobile, keep)) => Some((*n, *mobile, *keep)),
                 _ => None,
             };
+            let corporate_test_action = matches!(command.as_ref(), Some(Command::TestCorporate(_)));
             let pending = command.take();
             let result = (|| -> Result<_> {
                 if !initialized {
@@ -1355,7 +1521,7 @@ pub fn bind(
                         } else {
                             c
                         };
-                        if let Command::Start(choice, _, _, false, _) = &c {
+                        if let Command::Start(choice, _, _, false, _, _) = &c {
                             let id = if choice == "Automatic" || choice.is_empty() {
                                 None
                             } else {
@@ -1469,6 +1635,10 @@ pub fn bind(
                     band: last_ui.as_ref().map(|u| u.band).unwrap_or(0),
                     ready: true,
                     clients: devices,
+                    corp_running: false,
+                    corp_enforced: false,
+                    corp_counts: (0, 0, 0),
+                    corp_diag: last_ui.as_ref().and_then(|u| u.corp_diag.clone()),
                 }
             } else if let Some(s) = &state {
                 LastUiState {
@@ -1496,6 +1666,10 @@ pub fn bind(
                     band: if (0..=2).contains(&s.band) { s.band } else { 0 },
                     ready: s.ready,
                     clients: devices,
+                    corp_running: s.corporate_running,
+                    corp_enforced: s.corporate_enforced,
+                    corp_counts: s.corporate_counts,
+                    corp_diag: s.corporate_diag.clone(),
                 }
             } else {
                 LastUiState {
@@ -1515,6 +1689,10 @@ pub fn bind(
                     band: last_ui.as_ref().map(|u| u.band).unwrap_or(0),
                     ready: false,
                     clients: devices,
+                    corp_running: false,
+                    corp_enforced: false,
+                    corp_counts: (0, 0, 0),
+                    corp_diag: last_ui.as_ref().and_then(|u| u.corp_diag.clone()),
                 }
             };
             let ui_differs = last_ui.as_ref() != Some(&next_ui);
@@ -1575,6 +1753,69 @@ pub fn bind(
                 let clients_v = prev
                     .is_none_or(|u| u.clients != next_ui.clients)
                     .then(|| next_ui.clients.clone());
+                let corp_changed = prev.is_none_or(|u| {
+                    u.corp_running != next_ui.corp_running
+                        || u.corp_enforced != next_ui.corp_enforced
+                        || u.corp_counts != next_ui.corp_counts
+                        || u.corp_diag != next_ui.corp_diag
+                });
+                let corp_v = corp_changed.then(|| {
+                    let diag = next_ui.corp_diag.clone();
+                    let dns = diag
+                        .as_ref()
+                        .map(|d| {
+                            if d.corporate_dns_reachable {
+                                "Reachable"
+                            } else {
+                                "Unreachable"
+                            }
+                        })
+                        .unwrap_or("Unchecked");
+                    let discovery = diag
+                        .as_ref()
+                        .map(|d| {
+                            if d.domain_discovery {
+                                "Successful"
+                            } else {
+                                "Failed"
+                            }
+                        })
+                        .unwrap_or("Unchecked");
+                    let dcs = diag
+                        .as_ref()
+                        .map(|d| format!("{} available", d.domain_controllers_available))
+                        .unwrap_or_else(|| "Unchecked".to_string());
+                    let dns_conflicts = diag
+                        .as_ref()
+                        .map(|d| {
+                            if d.conflicting_dns_listeners {
+                                "Detected"
+                            } else {
+                                "None"
+                            }
+                        })
+                        .unwrap_or("Unchecked");
+                    let overlap = diag
+                        .as_ref()
+                        .map(|d| {
+                            if d.overlapping_subnets {
+                                "Detected"
+                            } else {
+                                "None"
+                            }
+                        })
+                        .unwrap_or("Unchecked");
+                    (
+                        next_ui.corp_running,
+                        next_ui.corp_enforced,
+                        next_ui.corp_counts,
+                        dns.to_string(),
+                        discovery.to_string(),
+                        dcs,
+                        dns_conflicts.to_string(),
+                        overlap.to_string(),
+                    )
+                });
                 let ok = problem.is_none();
                 let has_state = state.is_some();
                 let set_note_status = action || push_sharing || push_ready || first_tick;
@@ -1616,12 +1857,36 @@ pub fn bind(
                         } else if set_note_status {
                             let msg = if saved_band.is_some() && ok {
                                 "Settings saved"
+                            } else if corporate_test_action && ok {
+                                "Corporate test complete"
                             } else if active {
                                 "Sharing enabled"
                             } else {
                                 "Ready"
                             };
                             ui.set_note(msg.into());
+                        }
+                        if let Some((
+                            running,
+                            enforced,
+                            counts,
+                            dns,
+                            discovery,
+                            dcs,
+                            dns_conflicts,
+                            overlap,
+                        )) = corp_v
+                        {
+                            ui.set_corp_running(running);
+                            ui.set_corp_enforced(enforced);
+                            ui.set_corp_corporate_count(counts.0 as i32);
+                            ui.set_corp_internet_count(counts.1 as i32);
+                            ui.set_corp_blocked_count(counts.2 as i32);
+                            ui.set_corp_dns_status(dns.into());
+                            ui.set_corp_discovery_status(discovery.into());
+                            ui.set_corp_dc_status(dcs.into());
+                            ui.set_corp_dns_conflicts(dns_conflicts.into());
+                            ui.set_corp_subnet_overlap(overlap.into());
                         }
                         if let Some(devices) = clients_v {
                             let list: Vec<crate::Client> = devices
@@ -1630,6 +1895,7 @@ pub fn bind(
                                     ip: d.ip.as_str().into(),
                                     mac: d.mac.as_str().into(),
                                     rate: d.rate,
+                                    access: d.access,
                                     name: d.name.as_str().into(),
                                     speed: d.speed.as_str().into(),
                                     usage: d.usage.as_str().into(),

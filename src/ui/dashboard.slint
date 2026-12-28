@@ -424,6 +424,8 @@ component DeviceRow inherits Rectangle {
     in property <string> name;
     in property <string> speed;
     in property <int> rate;
+    in property <int> access;
+    in property <bool> corporate-mode;
     in property <bool> has-limits;
     in property <bool> chosen;
     in property <bool> locked;
@@ -468,9 +470,11 @@ component DeviceRow inherits Rectangle {
         color: Palette.accent-soft;
     }
     Hint {
-        x: parent.width - 112px; y: 29px; width: 100px; height: 18px;
+        x: parent.width - 118px; y: 29px; width: 106px; height: 18px;
         horizontal-alignment: right;
-        text: root.rate == -1 ? "IPv4 blocked" : root.rate == 0 ? (root.has-limits ? "Custom limits" : "Unlimited") : root.rate + " Mbps limit";
+        text: root.corporate-mode
+            ? (root.rate == -1 ? "Blocked" : root.access == 1 ? "Corporate" : "Internet only")
+            : (root.rate == -1 ? "IPv4 blocked" : root.rate == 0 ? (root.has-limits ? "Custom limits" : "Unlimited") : root.rate + " Mbps limit");
         font-size: 12px;
         color: root.rate == -1 ? Palette.danger-text : Palette.text-secondary;
     }
@@ -545,7 +549,7 @@ component NetworkRow inherits Rectangle {
     Hint { x: 12px; width: 124px; height: parent.height; text: root.caption; }
     Mono { x: 136px; width: 188px; height: parent.height; horizontal-alignment: right; color: root.accent ? Palette.accent-bright : Palette.text-primary; font-weight: 500; text: root.value == "" ? "—" : root.value; }
 }
-export struct Client { mac: string, ip: string, rate: int, name: string, speed: string, usage:string, up:int, down:int, quota:int, from-hour:int, until-hour:int }
+export struct Client { mac: string, ip: string, rate: int, access: int, name: string, speed: string, usage:string, up:int, down:int, quota:int, from-hour:int, until-hour:int }
 
 export component Dashboard inherits Window {
     title: "HotSoul";
@@ -606,6 +610,35 @@ export component Dashboard inherits Window {
     in property <string> session;
     callback set-limits(string,string,int,int,int,int,int);
     callback policy(string, string, int);
+    callback device-access(string, string, int);
+    callback forget-offline();
+    callback test-corporate();
+    callback save-corporate();
+    callback suggest-corporate(string);
+    in-out property <bool> corporate: false;
+    in-out property <string> corp-domain;
+    in-out property <string> corp-dns-primary;
+    in-out property <string> corp-dns-secondary;
+    in-out property <string> corp-dcs;
+    in-out property <string> corp-protected;
+    in-out property <string> corp-internet-dns;
+    in-out property <string> corp-approved;
+    in-out property <bool> corp-public-dns: false;
+    in-out property <bool> corp-default-blocked: false;
+    in-out property <bool> corp-protect-internal: true;
+    in-out property <bool> corp-prevent-guest-dns: true;
+    in-out property <bool> corp-stop-on-failure: true;
+    in-out property <string> corp-status;
+    in property <bool> corp-running;
+    in property <bool> corp-enforced;
+    in property <string> corp-dns-status: "Unchecked";
+    in property <string> corp-discovery-status: "Unchecked";
+    in property <string> corp-dc-status: "Unchecked";
+    in property <string> corp-dns-conflicts: "Unchecked";
+    in property <string> corp-subnet-overlap: "Unchecked";
+    in property <int> corp-corporate-count;
+    in property <int> corp-internet-count;
+    in property <int> corp-blocked-count;
 
     in property <image> plot;
     in property <string> down-unit;
@@ -856,6 +889,7 @@ export component Dashboard inherits Window {
 
     in-out property <string> draft-choice;
     in-out property <bool> draft-custom;
+    in-out property <bool> draft-corporate;
     in-out property <bool> draft-windows-dhcp;
     in-out property <string> draft-first;
     in-out property <string> draft-last;
@@ -863,13 +897,15 @@ export component Dashboard inherits Window {
     in-out property <string> draft-dns;
     private property <bool> editing-network: root.page == 3 && root.network-settings && !root.sharing && !root.busy;
     private property <bool> network-dirty: root.page == 3 && !root.sharing && (root.draft-choice != root.choice
-        || root.draft-custom != root.custom || (root.draft-custom && (root.draft-first != root.first
+        || root.draft-custom != root.custom || root.draft-corporate != root.corporate
+        || (root.draft-custom && (root.draft-first != root.first
         || root.draft-last != root.last || root.draft-hours != root.hours || root.draft-dns != root.dns
         || root.draft-windows-dhcp != root.windows-dhcp)));
     private property <string> preview-choice: root.editing-network ? root.draft-choice : root.choice;
     function reset-network() {
         root.draft-choice = root.choice;
         root.draft-custom = root.custom;
+        root.draft-corporate = root.corporate;
         root.draft-windows-dhcp = root.windows-dhcp;
         root.draft-first = root.first;
         root.draft-last = root.last;
@@ -885,8 +921,9 @@ export component Dashboard inherits Window {
         if !root.editing-network || (root.draft-custom && root.dhcp-error != "") { return; }
         root.choice = root.draft-choice;
         root.custom = root.draft-custom;
+        root.corporate = root.draft-custom && root.draft-corporate;
         if root.draft-custom {
-            root.windows-dhcp = root.draft-windows-dhcp;
+            root.windows-dhcp = root.draft-corporate ? false : root.draft-windows-dhcp;
             root.first = root.draft-first;
             root.last = root.draft-last;
             root.hours = root.draft-hours;
@@ -1471,7 +1508,7 @@ export component Dashboard inherits Window {
             MenuRow {
                 caption: "Network";
                 summary-start: 120px;
-                summary: (root.selected-source == "Automatic" ? "Automatic" : root.display-source) + (root.custom ? " · Router" : " · ICS");
+                summary: (root.selected-source == "Automatic" ? "Automatic" : root.display-source) + (root.corporate ? " · Corporate" : root.custom ? " · Router" : " · ICS");
                 active: root.page == 3;
                 glyph: @image-url("network.svg");
                 tapped => { root.open(root.page == 3 ? 0 : 3); }
@@ -1601,6 +1638,8 @@ export component Dashboard inherits Window {
                             kind: root.device-kind(device.name);
                             speed: device.speed;
                             rate: device.rate;
+                            access: device.access;
+                            corporate-mode: root.corporate;
                             has-limits: device.up > 0 || device.down > 0 || device.quota > 0 || device.from-hour != device.until-hour;
                             chosen: root.selected == device.mac;
                             locked: root.busy;
@@ -1625,10 +1664,16 @@ export component Dashboard inherits Window {
                         tapped => {root.change-approval(!root.require-approval);}
                     }
                     Hint {
-                        x: 0px; y: 42px; width: 336px; height: 90px; wrap: word-wrap; vertical-alignment: top;
+                        x: 0px; y: 42px; width: 336px; height: 58px; wrap: word-wrap; vertical-alignment: top;
                         text: !root.approval-available ? "Cannot read router.rules. Check saved device rules before sharing."
-                            : root.require-approval ? "New devices start blocked. Choose Unblock after a device joins to allow its IPv4 traffic. Saved rules still apply."
-                            : "New devices can use IPv4 immediately. Require approval to block unknown MAC addresses until you allow them.";
+                            : root.require-approval ? "New devices start blocked. Choose Internet only after a device joins to allow its IPv4 traffic. Saved rules still apply."
+                            : "New devices start Internet-only. Require approval or Block new devices to block unknown MAC addresses until allowed.";
+                    }
+                    if root.corporate : ActionButton {
+                        x: 0px; y: 104px; width: 174px; height: 32px; font-size: 12px;
+                        caption: "Forget offline permissions";
+                        disabled: root.busy || !root.admin;
+                        tapped => { root.forget-offline(); }
                     }
                 }
                 // Always behind the selected device card so a stale `selected` MAC never leaves a blank hole.
@@ -1685,7 +1730,7 @@ export component Dashboard inherits Window {
                             font-size: 12px;
                             text: device.mac;
                         }
-                        ActionButton {
+                        if !root.corporate : ActionButton {
                             x: 218px;
                             y: 18px;
                             width: 106px;
@@ -1700,8 +1745,28 @@ export component Dashboard inherits Window {
                                 }
                             }
                         }
-                        Hint { x: 12px; y: 68px; height: 18px; font-size: 12.5px; text: root.custom ? "Combined limit (Mbps)" : "Download limit (Mbps)"; }
-                        Rectangle {
+                        if root.corporate : Rectangle {
+                            width: 336px; height: 140px;
+                            Hint { x: 12px; y: 62px; height: 18px; font-size: 12px; text: "Access · changes apply immediately"; }
+                            Rectangle {
+                                x: 12px; y: 86px; width: 312px; height: 34px;
+                                border-radius: 6px; background: Palette.well;
+                                border-width: 1px; border-color: Palette.line;
+                                for access[i] in ["Internet only", "Corporate", "Blocked"] : SegButton {
+                                    x: 2px + i * 102.66px; y: 2px; width: 102.66px; height: 30px;
+                                    caption: access;
+                                    selected: device.rate == -1 ? i == 2 : device.access == i;
+                                    disabled: root.busy;
+                                    tapped => {
+                                        if !root.busy {
+                                            root.device-access(device.mac, device.ip, i);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        if !root.corporate : Hint { x: 12px; y: 68px; height: 18px; font-size: 12.5px; text: root.custom ? "Combined limit (Mbps)" : "Download limit (Mbps)"; }
+                        if !root.corporate : Rectangle {
                             x: 12px;
                             y: 94px;
                             width: 312px;
@@ -1740,7 +1805,7 @@ export component Dashboard inherits Window {
                     if root.editing == "" && root.limits-for == "" : Rectangle {
                         y: 148px; width: 336px; height: 44px;
                         Hint { x: 0px; width: 232px; y: 0px; height: 42px; wrap: word-wrap; font-size: 12px;
-                            text: device.rate < 0 ? "Unblock before changing limits." : device.usage != "" ? device.usage : "Rules are saved for this device.";
+                            text: device.rate < 0 ? (root.corporate ? "Select Internet only or Corporate to unblock." : "Unblock before changing limits.") : device.usage != "" ? device.usage : "Rules are saved for this device.";
                         }
                         ActionButton {
                             x: 236px; y: 6px; width: 100px; height: 32px;
@@ -2017,8 +2082,27 @@ export component Dashboard inherits Window {
                         caption: "Theme · " + (root.theme == 0 ? "Dark" : root.theme == 1 ? "Light" : "System");
                         tapped => {root.theme = Math.mod(root.theme + 1,3);root.save-prefs();}
                     }
-                    Label { x: 0px; y: 0px; height: 22px; text: "Connection details"; font-weight: 600; }
-                    Rectangle {
+                    Label { x: 0px; y: 0px; height: 22px; text: root.corporate ? "Corporate NAT status" : "Connection details"; font-weight: 600; }
+                    if root.corporate : Rectangle {
+                        y: 36px; width: 336px; height: 236px; background: Palette.well; border-radius: 8px;
+                        NetworkRow { y: 2px; caption: "Router"; value: root.corp-running ? "Running" : "Inactive"; accent: root.corp-running; }
+                        NetworkRow { y: 24px; caption: "Upstream"; value: root.missing ? "Offline" : root.display-source; }
+                        NetworkRow { y: 46px; caption: "Corporate DNS"; value: root.corp-dns-status; }
+                        NetworkRow { y: 68px; caption: "Domain discovery"; value: root.corp-discovery-status; }
+                        NetworkRow { y: 90px; caption: "Domain controllers"; value: root.corp-dc-status; }
+                        NetworkRow { y: 112px; caption: "Windows filters"; value: root.corp-enforced ? "Installed" : "Inactive"; accent: root.corp-enforced; }
+                        NetworkRow { y: 134px; caption: "DNS isolation"; value: root.corp-running ? "Unverified" : "Inactive"; }
+                        NetworkRow { y: 156px; caption: "IPv6 protection"; value: root.corp-running ? "Unverified" : "Inactive"; }
+                        Hint {
+                            x: 12px; y: 190px; width: 312px; height: 16px; font-size: 11.5px;
+                            text: "Corporate " + root.corp-corporate-count + " · Internet-only " + root.corp-internet-count + " · Blocked " + root.corp-blocked-count;
+                        }
+                        Hint {
+                            x: 12px; y: 208px; width: 312px; height: 16px; font-size: 11.5px;
+                            text: "DNS conflicts: " + root.corp-dns-conflicts + " · Subnet overlap: " + root.corp-subnet-overlap;
+                        }
+                    }
+                    if !root.corporate : Rectangle {
                         y: 36px; width: 336px; height: 232px; background: Palette.well; border-radius: 8px;
                         NetworkRow { y: 8px; caption: "Access"; value: root.admin ? "Administrator" : "Standard"; }
                         NetworkRow { y: 44px; caption: "Source"; value: root.missing ? "Offline" : root.display-source; }
@@ -2027,15 +2111,30 @@ export component Dashboard inherits Window {
                         NetworkRow { y: 152px; caption: "Hotspot"; value: !root.sharing ? "Off" : root.direct ? "Wi-Fi Direct" : "Mobile Hotspot"; }
                         NetworkRow { y: 188px; caption: "Uptime"; value: root.sharing ? root.uptime-text : "Inactive"; }
                     }
-                    ActionButton {
+                    if !root.corporate : ActionButton {
                         x: 148px; y: 334px; width: 188px; height: 34px;
                         caption: "Copy diagnostics";
                         tapped => {root.note = root.copy-report() ? "Diagnostics copied" : "Clipboard unavailable.";}
                     }
-                    ActionButton {
+                    if root.corporate : ActionButton {
+                        x: 224px; y: 334px; width: 112px; height: 34px; font-size: 11px;
+                        caption: "Copy diagnostics";
+                        tapped => {root.note = root.copy-report() ? "Diagnostics copied" : "Clipboard unavailable.";}
+                    }
+                    if root.corporate : ActionButton {
+                        x: 112px; y: 334px; width: 106px; height: 34px; font-size: 11px;
+                        caption: "Test connectivity"; disabled: root.busy;
+                        tapped => {root.test-corporate();}
+                    }
+                    if !root.corporate : ActionButton {
                         x: 0px; y: 334px; width: 138px; height: 34px;
                         caption: root.direct && root.sharing ? "Restart hotspot" : "Recheck"; disabled: root.busy;
                         tapped => {root.refresh-sources();if root.direct && root.sharing {root.repair();} else {root.retry();}}
+                    }
+                    if root.corporate : ActionButton {
+                        x: 0px; y: 334px; width: 106px; height: 34px; font-size: 11px;
+                        caption: "Recheck"; disabled: root.busy;
+                        tapped => {root.refresh-sources();root.retry();}
                     }
                     Hint {
                         x: 0px; y: 278px; width: 336px; height: 54px;
@@ -2043,13 +2142,14 @@ export component Dashboard inherits Window {
                         text: root.has-note-alert || root.busy ? root.note
                             : root.missing ? "Reconnect your internet source or select a different adapter in Settings."
                             : root.custom && !root.npcap ? "Install Npcap or select Windows ICS in Settings."
+                            : root.corporate && !root.corp-running ? "Turn on sharing to enforce Corporate NAT. Copied diagnostics omit domain names, addresses and device IDs."
                             : root.radio != "" && root.sharing ? root.radio : root.note;
                     }
                 }
                 if !root.network-settings && !root.diagnostics : Rectangle {
                     y: 126px; width: 336px; height: 380px;
                     Label { x: 0px; y: 0px; width: 158px; height: 20px; text: "Internet source"; font-weight: 600; }
-                    Hint { x: 162px; y: 0px; width: 174px; height: 20px; horizontal-alignment: right; text: root.custom && (!root.sharing || root.direct) ? "HotSoul router" : "Windows ICS"; }
+                    Hint { x: 162px; y: 0px; width: 174px; height: 20px; horizontal-alignment: right; text: root.corporate && (!root.sharing || root.direct) ? "Corporate NAT" : root.custom && (!root.sharing || root.direct) ? "HotSoul router" : "Windows ICS"; }
                     Rectangle {
                         y: 32px; width: 336px; height: 108px; background: Palette.well; border-color: Palette.line; border-width: 1px; border-radius: 8px;
                         NetworkRow { y: 6px; caption: "Adapter"; value: root.display-source; }
@@ -2069,7 +2169,7 @@ export component Dashboard inherits Window {
                 }
                 Rectangle {
                     visible: root.network-settings;
-                    y: 76px; width: 336px; height: 446px;
+                    y: 76px; width: 336px; height: parent.height - 153px;
                     Hint { x: 0px; y: 52px; height: 21px; text: root.sharing ? "Sharing from" : "Internet source"; }
                     refresh-button := Rectangle {
                         x: 245px; y: 50px; width: 91px; height: 24px;
@@ -2176,20 +2276,21 @@ export component Dashboard inherits Window {
                         border-color: Palette.line;
                         opacity: root.sharing || root.busy ? 0.82 : 1;
                         animate opacity { duration: Palette.reduced ? 0ms : 150ms; easing: ease-out; }
+                        private property <int> mode: root.draft-corporate ? 2 : root.draft-custom ? 1 : 0;
                         // Sliding pill highlight
                         Rectangle {
-                            x: root.draft-custom ? 169px : 3px;
+                            x: 3px + parent.mode * 110px;
                             y: 3px;
-                            width: 164px;
+                            width: parent.mode == 2 ? 110px : 108px;
                             height: 30px;
                             border-radius: 5px;
                             background: Palette.accent-fill;
-                            animate x { duration: Palette.reduced ? 0ms : 130ms; easing: cubic-bezier(0.22, 1, 0.36, 1); }
+                            animate x, width { duration: Palette.reduced ? 0ms : 130ms; easing: cubic-bezier(0.22, 1, 0.36, 1); }
                         }
                         SegButton {
                             x: 3px;
                             y: 3px;
-                            width: 164px;
+                            width: 108px;
                             height: 30px;
                             track-pill: true;
                             caption: "Windows ICS";
@@ -2198,18 +2299,18 @@ export component Dashboard inherits Window {
                             tapped => {
                                 if !root.sharing && !root.busy {
                                     root.draft-custom = false;
-
+                                    root.draft-corporate = false;
                                 }
                             }
                         }
                         SegButton {
-                            x: 169px;
+                            x: 113px;
                             y: 3px;
-                            width: 164px;
+                            width: 108px;
                             height: 30px;
                             track-pill: true;
                             caption: "HotSoul router";
-                            selected: root.draft-custom;
+                            selected: root.draft-custom && !root.draft-corporate;
                             opacity: root.mobile ? 0.45 : 1;
                             disabled: root.sharing || root.busy;
                             tapped => {
@@ -2219,7 +2320,31 @@ export component Dashboard inherits Window {
                                         root.error = "Choose Wi-Fi Direct for HotSoul router.";
                                     } else {
                                         root.draft-custom = true;
-
+                                        root.draft-corporate = false;
+                                    }
+                                }
+                            }
+                        }
+                        SegButton {
+                            x: 223px;
+                            y: 3px;
+                            width: 110px;
+                            height: 30px;
+                            track-pill: true;
+                            caption: "Corporate NAT";
+                            selected: root.draft-corporate;
+                            opacity: root.mobile ? 0.45 : 1;
+                            disabled: root.sharing || root.busy;
+                            tapped => {
+                                if !root.sharing && !root.busy {
+                                    if root.mobile {
+                                        root.open(2);
+                                        root.error = "Choose Wi-Fi Direct for Corporate NAT.";
+                                    } else {
+                                        root.draft-custom = true;
+                                        root.draft-corporate = true;
+                                        root.draft-windows-dhcp = false;
+                                        root.update-dhcp();
                                     }
                                 }
                             }
@@ -2245,7 +2370,7 @@ export component Dashboard inherits Window {
                             : "Windows manages address leases. Your selection applies when sharing starts.";
                     }
 
-                    if root.draft-custom : Rectangle {
+                    if root.draft-custom && !root.draft-corporate : Rectangle {
                         x: 0px;
                         y: 246px;
                         width: 336px;
@@ -2431,6 +2556,73 @@ export component Dashboard inherits Window {
                                     ? root.dhcp-error
                                     : "Relays gateway DNS requests to this server when needed.";
                             }
+                        }
+                    }
+                    if root.draft-corporate : Rectangle {
+                        x: 0px; y: 246px; width: 336px; height: parent.height - 246px;
+                        Label { x: 0px; y: 0px; width: 132px; height: 20px; text: "Corporate network"; font-weight: 600; }
+                        Hint {
+                            x: 136px; y: 0px; width: 200px; height: 20px; font-size: 11px;
+                            horizontal-alignment: right;
+                            color: Palette.accent-soft;
+                            overflow: elide;
+                            text: root.corp-status;
+                        }
+                        corp-list := Flickable {
+                            x: 0px; y: 24px; width: 334px; height: parent.height - 64px;
+                            content-height: 484px;
+                            content-width: self.width;
+                            Hint { x: 0px; y: 0px; height: 16px; font-size: 12px; text: "Active Directory domain"; }
+                            Field { x: 0px; y: 18px; width: 334px; height: 30px; value <=> root.corp-domain; accepted => { root.save-corporate(); } }
+                            Hint { x: 0px; y: 52px; height: 16px; font-size: 12px; text: "Primary corporate DNS"; }
+                            Field { x: 0px; y: 70px; width: 162px; height: 30px; value <=> root.corp-dns-primary; }
+                            Hint { x: 170px; y: 52px; height: 16px; font-size: 12px; text: "Secondary corporate DNS"; }
+                            Field { x: 170px; y: 70px; width: 162px; height: 30px; value <=> root.corp-dns-secondary; }
+                            Hint { x: 0px; y: 104px; height: 16px; font-size: 12px; text: "Domain controllers (comma-separated)"; }
+                            Field { x: 0px; y: 122px; width: 332px; height: 30px; value <=> root.corp-dcs; }
+                            Hint { x: 0px; y: 156px; height: 16px; font-size: 12px; text: "Protected corporate networks (CIDR, comma-separated)"; }
+                            Field { x: 0px; y: 174px; width: 332px; height: 30px; value <=> root.corp-protected; }
+                            Hint { x: 0px; y: 208px; height: 16px; font-size: 12px; text: "Internet-only DNS (comma-separated)"; }
+                            Field { x: 0px; y: 226px; width: 332px; height: 30px; value <=> root.corp-internet-dns; }
+                            Hint { x: 0px; y: 260px; height: 16px; font-size: 12px; text: "Approved internal resources (CIDR, comma-separated)"; }
+                            Field { x: 0px; y: 278px; width: 332px; height: 30px; value <=> root.corp-approved; }
+                            Hint { x: 0px; y: 320px; height: 20px; font-size: 12px; text: "Block new devices by default"; }
+                            MiniToggle { x: 292px; y: 319px; on: root.corp-default-blocked; requested => { root.corp-default-blocked = !root.corp-default-blocked; } }
+                            Hint { x: 0px; y: 344px; height: 20px; font-size: 12px; text: "Allow direct public DNS for corporate devices"; }
+                            MiniToggle { x: 292px; y: 343px; on: root.corp-public-dns; requested => { root.corp-public-dns = !root.corp-public-dns; } }
+                            Hint { x: 0px; y: 368px; height: 20px; font-size: 12px; text: "Protect internal network addresses"; }
+                            MiniToggle { x: 292px; y: 367px; on: root.corp-protect-internal; requested => { root.corp-protect-internal = !root.corp-protect-internal; } }
+                            Hint { x: 0px; y: 392px; height: 20px; font-size: 12px; text: "Prevent corporate DNS access for guests"; }
+                            MiniToggle { x: 292px; y: 391px; on: root.corp-prevent-guest-dns; requested => { root.corp-prevent-guest-dns = !root.corp-prevent-guest-dns; } }
+                            Hint { x: 0px; y: 416px; height: 20px; font-size: 12px; text: "Stop forwarding if enforcement fails"; }
+                            MiniToggle { x: 292px; y: 415px; on: root.corp-stop-on-failure; requested => { root.corp-stop-on-failure = !root.corp-stop-on-failure; } }
+                            Hint { x: 0px; y: 444px; width: 332px; height: 36px; font-size: 11px; wrap: word-wrap; text: "Corporate access is limited to approved DNS, domain controllers and resources. New devices never receive corporate access by default."; }
+                        }
+                        ScrollThumb {
+                            x: parent.width - 4px; y: 28px;
+                            track-height: parent.height - 70px;
+                            content-height: corp-list.content-height;
+                            content-y: corp-list.content-y;
+                        }
+                        ActionButton {
+                            x: 0px; y: parent.height - 36px; width: 80px; height: 32px; font-size: 11px;
+                            caption: "Suggest"; disabled: root.busy || root.sharing;
+                            tapped => { root.suggest-corporate(root.draft-choice); }
+                        }
+                        ActionButton {
+                            x: 84px; y: parent.height - 36px; width: 80px; height: 32px; font-size: 11px;
+                            caption: "Test"; disabled: root.busy;
+                            tapped => { root.test-corporate(); }
+                        }
+                        ActionButton {
+                            x: 168px; y: parent.height - 36px; width: 92px; height: 32px; font-size: 11px;
+                            caption: "Forget offline"; disabled: root.busy || !root.admin;
+                            tapped => { root.forget-offline(); }
+                        }
+                        ActionButton {
+                            x: 264px; y: parent.height - 36px; width: 72px; height: 32px; font-size: 11px; primary: true;
+                            caption: "Save"; disabled: root.busy || root.sharing;
+                            tapped => { root.save-corporate(); }
                         }
                     }
                 }

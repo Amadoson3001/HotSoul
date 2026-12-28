@@ -5,9 +5,13 @@ use super::{
     network::{Device, Result},
     port::Port,
 };
-use hotsoul_core::gateway::{GW, Gateway, Limits, Uplink};
 pub use hotsoul_core::lease::Pool;
+use hotsoul_core::{
+    corporate::{CorporateAccess, CorporateConfig},
+    gateway::{GW, Gateway, Limits, Uplink},
+};
 use std::{
+    collections::HashSet,
     net::Ipv4Addr,
     sync::{
         Arc, Mutex,
@@ -225,6 +229,7 @@ pub struct ServerOptions {
     pub windows_dhcp: bool,
     pub dhcp_muted: bool,
     pub auto_uplink: bool,
+    pub corporate: Option<CorporateConfig>,
 }
 pub struct Server {
     source_name: Arc<Mutex<String>>,
@@ -238,6 +243,8 @@ pub struct Server {
     worker: Option<thread::JoinHandle<()>>,
     neighbor_tx: Option<std::sync::mpsc::Sender<std::net::Ipv4Addr>>,
     neighbor_worker: Option<thread::JoinHandle<()>>,
+    corporate_domain: Option<String>,
+    _corporate_guard: Option<super::rules::CorporateGuard>,
 }
 impl Drop for Server {
     fn drop(&mut self) {
@@ -274,6 +281,117 @@ fn resolve_policy(
     }
     Ok((rate, caps))
 }
+fn access_policy(
+    current_rate: i32,
+    access: i32,
+    saved_limits: Limits,
+) -> std::result::Result<(i32, Limits), &'static str> {
+    if access == 2 {
+        if current_rate < 0 {
+            Ok((-1, saved_limits))
+        } else {
+            resolve_policy(current_rate, -1, None, saved_limits)
+        }
+    } else if current_rate < 0 {
+        // Unblocking preserves previously saved bandwidth caps, schedules and
+        // quotas unless the administrator edits them separately.
+        resolve_policy(current_rate, 0, None, saved_limits)
+    } else {
+        Ok((current_rate, saved_limits))
+    }
+}
+
+fn persist_access_rules(
+    access: i32,
+    save_rate: impl FnOnce() -> Result<()>,
+    mut save_corporate: impl FnMut(bool) -> Result<()>,
+) -> Result<()> {
+    match access {
+        0 => {
+            save_corporate(false)?;
+            save_rate()
+        }
+        1 => {
+            // A blocked device may already have a saved grant. Remove it
+            // before persisting an unblock, then save the requested grant.
+            save_corporate(false)?;
+            save_rate()?;
+            save_corporate(true)
+        }
+        // Blocking does not change the corporate permission.
+        _ => save_rate(),
+    }
+}
+
+#[test]
+fn access_persistence_orders_failures_safely() {
+    use std::cell::RefCell;
+    for (access, expected) in [
+        (0, vec!["corporate"]),
+        (1, vec!["corporate"]),
+        (2, vec!["rate"]),
+    ] {
+        let writes = RefCell::new(Vec::new());
+        let result = persist_access_rules(
+            access,
+            || {
+                writes.borrow_mut().push("rate");
+                Err("rate failed".into())
+            },
+            |_| {
+                writes.borrow_mut().push("corporate");
+                Err("corporate failed".into())
+            },
+        );
+        assert!(result.is_err());
+        assert_eq!(*writes.borrow(), expected);
+    }
+    for (access, expected) in [
+        (0, vec!["corporate", "rate"]),
+        (1, vec!["corporate", "rate", "corporate"]),
+    ] {
+        let writes = RefCell::new(Vec::new());
+        let result = persist_access_rules(
+            access,
+            || {
+                writes.borrow_mut().push("rate");
+                if access == 0 {
+                    Err("rate failed".into())
+                } else {
+                    Ok(())
+                }
+            },
+            |grant| {
+                writes.borrow_mut().push("corporate");
+                if grant {
+                    Err("corporate failed".into())
+                } else {
+                    Ok(())
+                }
+            },
+        );
+        assert!(result.is_err());
+        assert_eq!(*writes.borrow(), expected);
+    }
+    let writes = RefCell::new(Vec::new());
+    assert!(
+        persist_access_rules(
+            1,
+            || {
+                writes.borrow_mut().push("rate");
+                Err("rate failed".into())
+            },
+            |grant| {
+                writes
+                    .borrow_mut()
+                    .push(if grant { "grant" } else { "revoke" });
+                Ok(())
+            },
+        )
+        .is_err()
+    );
+    assert_eq!(*writes.borrow(), vec!["revoke", "rate"]);
+}
 impl Server {
     pub fn signal_stop(&self) {
         self.run.store(false, Ordering::Release);
@@ -291,6 +409,7 @@ impl Server {
             windows_dhcp,
             dhcp_muted,
             auto_uplink,
+            corporate,
         } = options;
         let src = if auto_uplink {
             resolved_source
@@ -359,6 +478,29 @@ impl Server {
         if pool.dns.octets()[..3] == gateway.octets()[..3] || pool.dns == ip {
             return Err("Choose external IPv4 DNS.".into());
         }
+        if let Some(config) = &corporate {
+            if windows_dhcp {
+                return Err("Corporate NAT requires HotSoul DHCP.".into());
+            }
+            if auto_uplink {
+                return Err(
+                    "Corporate NAT requires an explicitly selected upstream adapter.".into(),
+                );
+            }
+            config
+                .validate_for_gateway(gateway)
+                .map_err(|e| -> Box<dyn std::error::Error> { e.into() })?;
+            let conflicting = |listeners: Vec<Ipv4Addr>| {
+                listeners
+                    .iter()
+                    .any(|address| address.is_unspecified() || *address == gateway)
+            };
+            if conflicting(adapter::listeners(53)?) || conflicting(adapter::tcp_listeners(53)?) {
+                return Err(
+                    "Another DNS listener is active on the hotspot gateway (UDP/TCP 53).".into(),
+                );
+            }
+        }
 
         let mut row = MIB_IF_ROW2 {
             InterfaceIndex: index,
@@ -386,6 +528,17 @@ impl Server {
             for (mac, (rate, limits)) in rules.entries {
                 router.restore(mac, rate, limits);
             }
+            if let Some(config) = &corporate {
+                router
+                    .configure_corporate(config.clone())
+                    .map_err(|e| -> Box<dyn std::error::Error> { e.into() })?;
+                // Missing or corrupted corporate rules never grant access.
+                if let Ok(rules) = super::policies::CorporateRules::load(&config.domain) {
+                    for (mac, access) in rules.entries {
+                        router.restore_access(mac, access);
+                    }
+                }
+            }
             if windows_dhcp {
                 router.use_windows_dhcp();
             }
@@ -399,6 +552,11 @@ impl Server {
                 router.forward_gateway_dns();
             }
         }
+        let corporate_guard = match &corporate {
+            Some(_) => Some(super::rules::CorporateGuard::install(index)?),
+            None => None,
+        };
+        let corporate_domain = corporate.as_ref().map(|config| config.domain.clone());
         let run = Arc::new(AtomicBool::new(true));
         let stop_event = StopEvent::new().map(Arc::new);
         let worker_stop = stop_event.clone();
@@ -617,6 +775,8 @@ impl Server {
             neighbor_worker: Some(neighbor_worker),
             g,
             run,
+            corporate_domain,
+            _corporate_guard: corporate_guard,
         };
         server.status.recv_timeout(Duration::from_secs(5))??;
         Ok((server, initial_name))
@@ -660,7 +820,7 @@ impl Server {
         let router = self.g.lock().unwrap();
         router
             .client_info()
-            .map(|(m, ip, rate, name, rx_bps, tx_bps)| {
+            .map(|(m, ip, rate, name, rx_bps, tx_bps, access)| {
                 let mbps = (rx_bps as f64 + tx_bps as f64) * 0.000008;
                 let speed = if mbps >= 1.0 {
                     format!("{mbps:.1} Mbps")
@@ -681,11 +841,145 @@ impl Server {
                     mac: format_mac(m),
                     ip: ip.to_string(),
                     rate,
+                    access: if rate < 0 {
+                        2
+                    } else if access == CorporateAccess::Corporate {
+                        1
+                    } else {
+                        0
+                    },
                     name: name.to_string(),
                     speed,
                 }
             })
             .collect()
+    }
+    pub fn corporate_running(&self) -> bool {
+        self.corporate_domain.is_some()
+    }
+    pub fn corporate_enforced(&self) -> bool {
+        self.corporate_domain.is_some() && self._corporate_guard.is_some()
+    }
+    pub fn corporate_counts(&self) -> (usize, usize, usize) {
+        self.g.lock().unwrap().corporate_counts()
+    }
+    pub fn set_device_access(&self, mac: String, ip: String, access: i32) -> Result<()> {
+        let id = super::policies::mac(&mac).ok_or("Invalid MAC.")?;
+        let addr = ip.parse::<Ipv4Addr>()?;
+        if !(0..=2).contains(&access) {
+            return Err("Invalid access level.".into());
+        }
+        let domain = self
+            .corporate_domain
+            .as_deref()
+            .ok_or("Corporate access requires Corporate NAT.")?;
+        let mut rate_rules = super::policies::Rules::load(true)?;
+        let mut corp_rules = super::policies::CorporateRules::load(domain)?;
+        let mut g = self.g.lock().unwrap();
+        if access == 1 && !g.corporate_configured() {
+            return Err("Corporate configuration is not active.".into());
+        }
+        let current = g
+            .clients()
+            .find(|(m, i, _)| *m == id && *i == addr)
+            .ok_or("Lease changed. Refresh devices?")?;
+        let current_rate = current.2;
+        let live_limits = g
+            .usage(addr)
+            .map(|(_, limits, _)| limits)
+            .unwrap_or_default();
+        let saved_limits = rate_rules
+            .entries
+            .get(&id)
+            .map(|entry| entry.1)
+            .unwrap_or(live_limits);
+        let (target_rate, caps) = access_policy(current_rate, access, saved_limits)?;
+        let original_rates = rate_rules.clone();
+        rate_rules.entries.insert(id, (target_rate, caps));
+        // Revocations must reach disk before an unblock, while a grant must
+        // be the last write. A failed second write can then never introduce
+        // a corporate permission the caller was told had failed.
+        let mut rate_saved = false;
+        let mut revoked = false;
+        let result = persist_access_rules(
+            access,
+            || {
+                rate_rules.save(true)?;
+                rate_saved = true;
+                Ok(())
+            },
+            |grant| {
+                corp_rules.set(
+                    id,
+                    if grant {
+                        CorporateAccess::Corporate
+                    } else {
+                        CorporateAccess::InternetOnly
+                    },
+                );
+                corp_rules.save()?;
+                revoked = !grant;
+                Ok(())
+            },
+        );
+        if let Err(error) = result {
+            if revoked {
+                // Hold the gateway lock through all writes. Never leave a live
+                // corporate flow after committing the safe intermediate state.
+                g.set_access(id, addr, CorporateAccess::InternetOnly);
+                if rate_saved && original_rates.save(true).is_err() {
+                    g.restore(id, target_rate, caps);
+                    g.policy(id, addr, target_rate);
+                    return Err(format!(
+                        "Grant failed and rate rollback failed. Device is internet-only: {error}"
+                    )
+                    .into());
+                }
+                return Err(format!("Save failed. Corporate access was removed: {error}").into());
+            }
+            return Err(error);
+        }
+        g.restore(id, target_rate, caps);
+        if !g.policy(id, addr, target_rate) {
+            return Err("Rule saved but could not apply to active lease.".into());
+        }
+        if access == 0 || access == 1 {
+            let access = if access == 1 {
+                CorporateAccess::Corporate
+            } else {
+                CorporateAccess::InternetOnly
+            };
+            if !g.set_access(id, addr, access) {
+                return Err("Rule saved but could not apply access level.".into());
+            }
+        }
+        Ok(())
+    }
+    pub fn forget_offline_corporate(&self) -> Result<usize> {
+        let domain = self
+            .corporate_domain
+            .as_deref()
+            .ok_or("Corporate access requires Corporate NAT.")?;
+        let mut g = self.g.lock().unwrap();
+        let removed = g.forget_offline_access();
+        let online: HashSet<_> = g.clients().map(|(mac, _, _)| mac).collect();
+        // A corrupted permission file cannot grant access; clearing offline
+        // permissions is allowed to replace it with an empty valid profile.
+        let mut rules = super::policies::CorporateRules::load(domain).unwrap_or_else(|_| {
+            super::policies::CorporateRules {
+                profile: domain.to_string(),
+                entries: Default::default(),
+            }
+        });
+        let mut offline = rules.forget_offline(&online);
+        for mac in removed {
+            if !offline.contains(&mac) {
+                offline.push(mac);
+            }
+        }
+        rules.save()?;
+        drop(g);
+        Ok(offline.len())
     }
     pub fn policy(
         &self,
@@ -807,6 +1101,24 @@ mod tests {
         }
         assert_eq!(resolve_policy(-1, -1, None, custom), Ok((-1, custom)));
         assert_eq!(resolve_policy(-1, 0, None, custom), Ok((0, custom)));
+    }
+
+    #[test]
+    fn access_changes_preserve_bandwidth_limits_quotas_and_schedules() {
+        let custom = Limits {
+            up: 5,
+            down: 10,
+            quota_mb: 500,
+            from_utc: 22,
+            until_utc: 6,
+        };
+        // Internet only <-> Corporate never alters saved caps or rate.
+        assert_eq!(access_policy(25, 0, custom), Ok((25, custom)));
+        assert_eq!(access_policy(25, 1, custom), Ok((25, custom)));
+        assert_eq!(access_policy(-1, 1, custom), Ok((0, custom)));
+        assert_eq!(access_policy(-1, 0, custom), Ok((0, custom)));
+        assert_eq!(access_policy(25, 2, custom), Ok((-1, custom)));
+        assert_eq!(access_policy(-1, 2, custom), Ok((-1, custom)));
     }
 
     #[test]

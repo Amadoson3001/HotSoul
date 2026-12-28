@@ -8,6 +8,7 @@ pub struct Config {
     pub choice: String,
     pub theme: i32,
     pub custom: bool,
+    pub corporate: bool,
     pub windows_dhcp: bool,
     pub mobile: bool,
     pub target_band: i32,
@@ -26,6 +27,7 @@ impl Default for Config {
             choice: "Automatic".to_string(),
             theme: 0,
             custom: false,
+            corporate: false,
             windows_dhcp: false,
             mobile: false,
             target_band: 0,
@@ -103,10 +105,7 @@ fn valid_dns_ip(v: &str) -> bool {
 
 impl Config {
     fn path() -> PathBuf {
-        let root = std::env::var_os("LOCALAPPDATA")
-            .map(PathBuf::from)
-            .unwrap_or_else(std::env::temp_dir);
-        root.join("HotSoul").join("config.ini")
+        hotsoul_core::corporate::default_directory().join("config.ini")
     }
 
     pub fn serialize(&self) -> String {
@@ -117,6 +116,11 @@ impl Config {
             &mut out,
             "custom",
             if self.custom { "true" } else { "false" },
+        );
+        push_line(
+            &mut out,
+            "corporate",
+            if self.corporate { "true" } else { "false" },
         );
         push_line(
             &mut out,
@@ -178,6 +182,11 @@ impl Config {
                 "custom" => {
                     if let Some(b) = parse_bool(v) {
                         cfg.custom = b;
+                    }
+                }
+                "corporate" => {
+                    if let Some(b) = parse_bool(v) {
+                        cfg.corporate = b;
                     }
                 }
                 "windows_dhcp" => {
@@ -245,9 +254,14 @@ impl Config {
         }
         if cfg.mobile {
             cfg.custom = false;
+            cfg.corporate = false;
             if cfg.target_band == 3 {
                 cfg.target_band = 0;
             }
+        }
+        if cfg.corporate {
+            cfg.custom = true;
+            cfg.windows_dhcp = false;
         }
         cfg
     }
@@ -297,6 +311,7 @@ mod tests {
             choice: "Ethernet\r\nBad".into(),
             theme: 2,
             custom: true,
+            corporate: true,
             windows_dhcp: true,
             mobile: false,
             target_band: 2,
@@ -312,7 +327,8 @@ mod tests {
         let decoded = Config::parse(&encoded);
         assert_eq!(decoded.choice, "EthernetBad");
         assert!(decoded.custom);
-        assert!(decoded.windows_dhcp);
+        assert!(decoded.corporate);
+        assert!(!decoded.windows_dhcp);
         assert!(!decoded.mobile);
         assert_eq!(decoded.target_band, 2);
         assert!(decoded.keep_band);
@@ -341,7 +357,17 @@ mod tests {
         let cfg = Config::parse(raw);
         assert!(cfg.mobile);
         assert!(!cfg.custom);
+        assert!(!cfg.corporate);
         assert_eq!(cfg.target_band, 0);
+    }
+
+    #[test]
+    fn corporate_mode_implies_router_and_custom_dhcp() {
+        let raw = "corporate=true\ncustom=false\nwindows_dhcp=true\n";
+        let cfg = Config::parse(raw);
+        assert!(cfg.corporate);
+        assert!(cfg.custom);
+        assert!(!cfg.windows_dhcp);
     }
 
     #[test]

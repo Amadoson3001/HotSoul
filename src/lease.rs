@@ -48,6 +48,17 @@ impl Leases {
             .filter(|s| !s.is_empty())
     }
     pub fn reply(&mut self, p: &[u8], gw: Ipv4Addr, pool: Pool) -> Option<Vec<u8>> {
+        self.reply_with_dns(p, gw, pool, pool.dns)
+    }
+    /// Reply with an explicit DHCP option 6 DNS server (used by Corporate NAT
+    /// to advertise the controlled gateway DNS relay).
+    pub fn reply_with_dns(
+        &mut self,
+        p: &[u8],
+        gw: Ipv4Addr,
+        pool: Pool,
+        dns: Ipv4Addr,
+    ) -> Option<Vec<u8>> {
         if p.len() < 244
             || p[..4] != [1, 1, 6, 0]
             || p[236..240] != [99, 130, 83, 99]
@@ -192,7 +203,7 @@ impl Leases {
             (51, seconds.to_be_bytes()),
             (1, [255, 255, 255, 0]),
             (3, gw.octets()),
-            (6, pool.dns.octets()),
+            (6, dns.octets()),
         ] {
             out[pos] = code;
             out[pos + 1] = 4;

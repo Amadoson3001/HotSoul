@@ -529,6 +529,7 @@ impl Direct {
                 None,
                 false,
                 resolved_source.clone(),
+                None,
             ) {
                 Err(e) if attempt < 2 && e.to_string().starts_with("ICS target:") => {
                     wait_for_direct_clear(Duration::from_millis(1500), Duration::from_millis(20))?;
@@ -538,6 +539,7 @@ impl Direct {
         }
         unreachable!()
     }
+    #[allow(clippy::too_many_arguments)]
     pub fn publish(
         source: GUID,
         name: &HSTRING,
@@ -546,15 +548,25 @@ impl Direct {
         pool: Option<super::dhcp::Pool>,
         windows_dhcp: bool,
         resolved_source: Option<super::adapter::Source>,
+        corporate: Option<hotsoul_core::corporate::CorporateConfig>,
     ) -> Result<Self> {
         if pool.is_some() && !super::port::installed() {
             return Err("Rust router requires Npcap.".into());
         }
         let (ap, id) = Self::advertise(name, password)?;
-        ap.attach(id, source, explicit, pool, windows_dhcp, resolved_source)
+        ap.attach(
+            id,
+            source,
+            explicit,
+            pool,
+            windows_dhcp,
+            resolved_source,
+            corporate,
+        )
     }
     // Probe before starting DHCP or ICS. Windows chooses the channel on each
     // publication. Only the final publisher may take ownership of sharing.
+    #[allow(clippy::too_many_arguments)]
     pub fn compatible(
         source: GUID,
         name: &HSTRING,
@@ -563,6 +575,7 @@ impl Direct {
         pool: Option<super::dhcp::Pool>,
         windows_dhcp: bool,
         resolved_source: Option<super::adapter::Source>,
+        corporate: Option<hotsoul_core::corporate::CorporateConfig>,
     ) -> Result<Self> {
         use super::radio::{BandLease, low_five};
         use std::io::Write;
@@ -583,6 +596,7 @@ impl Direct {
                     pool,
                     windows_dhcp,
                     resolved_source,
+                    corporate,
                 )
             } else {
                 Self::start(
@@ -626,8 +640,15 @@ impl Direct {
                 match selected {
                     Ok((mut ap, id, ch)) if band == 1 || low_five(ch) => {
                         ap.band_lease = Some(guard);
-                        let ap =
-                            ap.attach(id, source, explicit, pool, windows_dhcp, resolved_source)?;
+                        let ap = ap.attach(
+                            id,
+                            source,
+                            explicit,
+                            pool,
+                            windows_dhcp,
+                            resolved_source,
+                            corporate,
+                        )?;
                         let Some(lease) = ap.band_lease.as_ref() else {
                             return Err("Radio unavailable.".into());
                         };
@@ -785,6 +806,7 @@ impl Direct {
         }
         Err("No active Wi-Fi Direct interface.".into())
     }
+    #[allow(clippy::too_many_arguments)]
     fn attach(
         mut self,
         id: GUID,
@@ -793,6 +815,7 @@ impl Direct {
         pool: Option<super::dhcp::Pool>,
         windows_dhcp: bool,
         resolved_source: Option<super::adapter::Source>,
+        corporate: Option<hotsoul_core::corporate::CorporateConfig>,
     ) -> Result<Self> {
         if let Some(pool) = pool {
             super::network::progress("Checking DHCP on the hotspot…", false);
@@ -861,6 +884,7 @@ impl Direct {
                 windows_dhcp,
                 dhcp_muted,
                 auto_uplink: !explicit,
+                corporate,
             })?;
             self.source = name;
             self.server = Some(server);
@@ -1038,6 +1062,7 @@ impl Direct {
                 mac: format_mac(p),
                 ip: ip.to_string(),
                 rate: 0,
+                access: 0,
                 name: String::new(),
                 speed: String::new(),
                 usage: Default::default(),

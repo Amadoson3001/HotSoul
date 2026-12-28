@@ -1,4 +1,5 @@
 //! Platform-free HotSoul networking logic. The self-check never opens a socket.
+pub mod corporate;
 pub mod gateway;
 pub mod lease;
 pub mod nat;

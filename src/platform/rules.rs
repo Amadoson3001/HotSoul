@@ -188,6 +188,150 @@ impl DhcpMute {
         }
     }
 }
+/// Dynamic WFP enforcement for Corporate NAT. Blocks Windows kernel IPv4/IPv6
+/// forwarding on the hotspot adapter (so ICS or `IpEnableRouter` cannot bypass
+/// the user-mode policy engine), blocks inbound traffic to local Windows
+/// services except the DHCP listener needed by WlanSvc, and blocks IPv6
+/// transport/forwarding/advertisements on the hotspot interface. All filters
+/// are removed when the dynamic engine closes (guard drop).
+pub struct CorporateGuard {
+    engine: HANDLE,
+}
+impl Drop for CorporateGuard {
+    fn drop(&mut self) {
+        unsafe {
+            if !self.engine.is_null() {
+                FwpmEngineClose0(self.engine);
+            }
+        }
+    }
+}
+#[allow(clippy::too_many_arguments)]
+unsafe fn add_corp_filter(
+    engine: HANDLE,
+    layer: windows_sys::core::GUID,
+    title: &mut Vec<u16>,
+    conditions: &mut [FWPM_FILTER_CONDITION0],
+    weight: u64,
+    action: FWP_ACTION_TYPE,
+) -> Result<()> {
+    let mut weight_value = weight;
+    let mut filter = FWPM_FILTER0 {
+        layerKey: layer,
+        subLayerKey: FWPM_SUBLAYER_UNIVERSAL,
+        numFilterConditions: conditions.len() as u32,
+        filterCondition: conditions.as_mut_ptr(),
+        weight: FWP_VALUE0 {
+            r#type: FWP_UINT64,
+            Anonymous: FWP_VALUE0_0 {
+                uint64: &mut weight_value,
+            },
+        },
+        ..Default::default()
+    };
+    filter.displayData.name = title.as_mut_ptr();
+    filter.action.r#type = action;
+    check(unsafe { FwpmFilterAdd0(engine, &filter, null_mut(), null_mut()) })
+}
+unsafe fn iface_condition(luid: *mut u64) -> FWPM_FILTER_CONDITION0 {
+    FWPM_FILTER_CONDITION0 {
+        fieldKey: FWPM_CONDITION_IP_LOCAL_INTERFACE,
+        matchType: FWP_MATCH_EQUAL,
+        conditionValue: FWP_CONDITION_VALUE0 {
+            r#type: FWP_UINT64,
+            Anonymous: FWP_CONDITION_VALUE0_0 { uint64: luid },
+        },
+    }
+}
+unsafe fn proto_condition(protocol: u8) -> FWPM_FILTER_CONDITION0 {
+    FWPM_FILTER_CONDITION0 {
+        fieldKey: FWPM_CONDITION_IP_PROTOCOL,
+        matchType: FWP_MATCH_EQUAL,
+        conditionValue: FWP_CONDITION_VALUE0 {
+            r#type: FWP_UINT8,
+            Anonymous: FWP_CONDITION_VALUE0_0 { uint8: protocol },
+        },
+    }
+}
+unsafe fn port_condition(field: windows_sys::core::GUID, port: u16) -> FWPM_FILTER_CONDITION0 {
+    FWPM_FILTER_CONDITION0 {
+        fieldKey: field,
+        matchType: FWP_MATCH_EQUAL,
+        conditionValue: FWP_CONDITION_VALUE0 {
+            r#type: FWP_UINT16,
+            Anonymous: FWP_CONDITION_VALUE0_0 { uint16: port },
+        },
+    }
+}
+impl CorporateGuard {
+    pub fn install(index: u32) -> Result<Self> {
+        let mut luid = Default::default();
+        let session = FWPM_SESSION0 {
+            flags: FWPM_SESSION_FLAG_DYNAMIC,
+            ..Default::default()
+        };
+        unsafe {
+            check(ConvertInterfaceIndexToLuid(index, &mut luid))?;
+            let mut luid_value = luid.Value;
+            let mut engine = null_mut();
+            check(FwpmEngineOpen0(null(), 10, null(), &session, &mut engine))?;
+            let guard = Self { engine };
+            let title = |text: &str| text.encode_utf16().chain(Some(0)).collect::<Vec<u16>>();
+            for (layer, name) in [
+                (
+                    FWPM_LAYER_IPFORWARD_V4,
+                    "HotSoul corporate forward V4 block",
+                ),
+                (
+                    FWPM_LAYER_IPFORWARD_V6,
+                    "HotSoul corporate forward V6 block",
+                ),
+                (
+                    FWPM_LAYER_INBOUND_TRANSPORT_V4,
+                    "HotSoul corporate local service block",
+                ),
+                (
+                    FWPM_LAYER_INBOUND_TRANSPORT_V6,
+                    "HotSoul corporate IPv6 inbound block",
+                ),
+                (
+                    FWPM_LAYER_OUTBOUND_TRANSPORT_V6,
+                    "HotSoul corporate IPv6 outbound block",
+                ),
+            ] {
+                let mut name = title(name);
+                let mut conditions = [iface_condition(&mut luid_value)];
+                add_corp_filter(
+                    guard.engine,
+                    layer,
+                    &mut name,
+                    &mut conditions,
+                    0x0FFF_FFFF_FFFF_FF00,
+                    FWP_ACTION_BLOCK,
+                )?;
+            }
+            // Keep the minimum local service required by WlanSvc/SharedAccess:
+            // inbound DHCP (client 68 -> server 67) on the hotspot adapter.
+            let mut name = title("HotSoul corporate DHCP permit");
+            let mut conditions = [
+                iface_condition(&mut luid_value),
+                proto_condition(17),
+                port_condition(FWPM_CONDITION_IP_LOCAL_PORT, 67),
+                port_condition(FWPM_CONDITION_IP_REMOTE_PORT, 68),
+            ];
+            add_corp_filter(
+                guard.engine,
+                FWPM_LAYER_INBOUND_TRANSPORT_V4,
+                &mut name,
+                &mut conditions,
+                0x0FFF_FFFF_FFFF_FF10,
+                FWP_ACTION_PERMIT,
+            )?;
+            Ok(guard)
+        }
+    }
+}
+
 unsafe extern "system" fn notify(
     _: HANDLE,
     _: HANDLE,

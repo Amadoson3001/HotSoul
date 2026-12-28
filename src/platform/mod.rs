@@ -1,5 +1,6 @@
 pub(crate) mod adapter;
 mod automation;
+pub(crate) mod corporate_diag;
 mod dhcp;
 mod direct;
 pub(crate) mod network;

@@ -141,6 +141,360 @@ fn default_routes() -> Option<HashMap<u32, (u8, u32, Ipv4Addr)>> {
     Some(routes)
 }
 
+#[link(name = "netapi32")]
+unsafe extern "system" {
+    fn NetGetJoinInformation(server: *const u16, name: *mut *mut u16, status: *mut i32) -> u32;
+    fn NetApiBufferFree(buffer: *mut std::ffi::c_void) -> u32;
+}
+
+fn joined_domain() -> Option<String> {
+    let mut name = null_mut();
+    let mut status = 0i32;
+    let code = unsafe { NetGetJoinInformation(null_mut(), &mut name, &mut status) };
+    let result = if code == 0 && status == 3 && !name.is_null() {
+        let mut length = 0usize;
+        unsafe {
+            while length < 256 && *name.add(length) != 0 {
+                length += 1;
+            }
+            Some(String::from_utf16_lossy(std::slice::from_raw_parts(
+                name, length,
+            )))
+        }
+    } else {
+        None
+    };
+    if !name.is_null() {
+        unsafe {
+            NetApiBufferFree(name.cast());
+        }
+    }
+    result.filter(|value| !value.trim().is_empty())
+}
+
+/// Normal user's HotSoul data directory for the interactive desktop session.
+/// When a standard user launches an elevated helper with different admin
+/// credentials, the elevated token's LOCALAPPDATA points at the admin profile;
+/// this resolves the logged-on console user's directory so both processes use
+/// the same config and rule files.
+pub fn interactive_user_data_directory() -> Option<std::path::PathBuf> {
+    use std::{ffi::c_void, path::PathBuf};
+    const WTS_CURRENT_SESSION: u32 = u32::MAX;
+    const WTS_USERNAME: i32 = 5;
+    #[link(name = "wtsapi32")]
+    unsafe extern "system" {
+        fn WTSQuerySessionInformationW(
+            server: *mut c_void,
+            session_id: u32,
+            info_class: i32,
+            buffer: *mut *mut u16,
+            bytes: *mut u32,
+        ) -> i32;
+        fn WTSFreeMemory(memory: *mut c_void);
+    }
+    let mut buffer: *mut u16 = std::ptr::null_mut();
+    let mut bytes = 0u32;
+    let ok = unsafe {
+        WTSQuerySessionInformationW(
+            std::ptr::null_mut(),
+            WTS_CURRENT_SESSION,
+            WTS_USERNAME,
+            &mut buffer,
+            &mut bytes,
+        )
+    };
+    if ok == 0 || buffer.is_null() || bytes < 2 {
+        return None;
+    }
+    let length = (bytes as usize / 2).min(256);
+    let mut units = Vec::with_capacity(length);
+    unsafe {
+        for index in 0..length {
+            let value = *buffer.add(index);
+            if value == 0 {
+                break;
+            }
+            units.push(value);
+        }
+        WTSFreeMemory(buffer.cast());
+    }
+    let user = String::from_utf16_lossy(&units);
+    if user.is_empty() || user == "." || user == ".." || user.contains(['\\', '/', ':']) {
+        return None;
+    }
+    let drive = std::env::var_os("SystemDrive")
+        .map(|value| value.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "C:".to_string());
+    let directory = PathBuf::from(format!(
+        "{}\\Users\\{}\\AppData\\Local\\HotSoul",
+        drive, user
+    ));
+    directory.is_dir().then_some(directory)
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CorporateSuggestion {
+    pub dns: Vec<Ipv4Addr>,
+    pub internet_dns: Vec<Ipv4Addr>,
+    pub dns_suffix: String,
+    pub address: Ipv4Addr,
+    pub prefix: u8,
+    pub routes: Vec<hotsoul_core::corporate::Ipv4Network>,
+}
+impl Default for CorporateSuggestion {
+    fn default() -> Self {
+        Self {
+            dns: Vec::new(),
+            internet_dns: Vec::new(),
+            dns_suffix: String::new(),
+            address: Ipv4Addr::UNSPECIFIED,
+            prefix: 24,
+            routes: Vec::new(),
+        }
+    }
+}
+
+fn valid_dns_address(address: Ipv4Addr) -> bool {
+    !address.is_unspecified()
+        && !address.is_loopback()
+        && !address.is_link_local()
+        && !address.is_multicast()
+        && !address.is_broadcast()
+}
+
+fn parse_dns_servers(text: &str) -> Vec<Ipv4Addr> {
+    let mut out = Vec::new();
+    for token in text.split(|c: char| c.is_ascii_whitespace() || matches!(c, ',' | ';')) {
+        let token = token.trim();
+        if token.is_empty() {
+            continue;
+        }
+        if let Ok(address) = token.parse::<Ipv4Addr>()
+            && valid_dns_address(address)
+            && !out.contains(&address)
+        {
+            out.push(address);
+        }
+    }
+    out
+}
+
+fn split_suggested_dns(addresses: Vec<Ipv4Addr>) -> (Vec<Ipv4Addr>, Vec<Ipv4Addr>) {
+    let mut corporate = Vec::new();
+    let mut public = Vec::new();
+    for address in addresses.into_iter().filter(|ip| valid_dns_address(*ip)) {
+        let target = if hotsoul_core::corporate::config::is_public_unicast(address) {
+            &mut public
+        } else {
+            &mut corporate
+        };
+        if !target.contains(&address) {
+            target.push(address);
+        }
+    }
+    if corporate.is_empty() {
+        corporate = public.clone();
+        public.clear();
+    }
+    (corporate, public)
+}
+
+fn registry_dns_servers(id: GUID) -> Vec<Ipv4Addr> {
+    use windows_sys::Win32::System::Registry::{HKEY_LOCAL_MACHINE, RRF_RT_REG_SZ, RegGetValueW};
+    let key = format!(
+        "SYSTEM\\CurrentControlSet\\Services\\Tcpip\\Parameters\\Interfaces\\{{{:08X}-{:04X}-{:04X}-{:02X}{:02X}-{:02X}{:02X}{:02X}{:02X}{:02X}{:02X}}}",
+        id.data1,
+        id.data2,
+        id.data3,
+        id.data4[0],
+        id.data4[1],
+        id.data4[2],
+        id.data4[3],
+        id.data4[4],
+        id.data4[5],
+        id.data4[6],
+        id.data4[7],
+    );
+    let key_wide: Vec<u16> = key.encode_utf16().chain(Some(0)).collect();
+    for value_name in ["DhcpNameServer", "NameServer"] {
+        let value_wide: Vec<u16> = value_name.encode_utf16().chain(Some(0)).collect();
+        let mut buffer = [0u16; 512];
+        let mut bytes = (buffer.len() * 2) as u32;
+        let code = unsafe {
+            RegGetValueW(
+                HKEY_LOCAL_MACHINE,
+                key_wide.as_ptr(),
+                value_wide.as_ptr(),
+                RRF_RT_REG_SZ,
+                null_mut(),
+                buffer.as_mut_ptr().cast(),
+                &mut bytes,
+            )
+        };
+        if code != 0 {
+            continue;
+        }
+        let length = buffer.iter().position(|c| *c == 0).unwrap_or(buffer.len());
+        let parsed = parse_dns_servers(&String::from_utf16_lossy(&buffer[..length]));
+        if !parsed.is_empty() {
+            return parsed;
+        }
+    }
+    Vec::new()
+}
+
+/// Read-only suggestion from the selected adapter's existing configuration.
+/// Does not scan the network or change adapter settings.
+pub fn suggest_corporate(source: &Source) -> Option<CorporateSuggestion> {
+    use windows_sys::Win32::Networking::WinSock::SOCKADDR_IN;
+    let mut size = 0u32;
+    unsafe {
+        GetAdaptersAddresses(
+            AF_INET as u32,
+            GAA_FLAG_INCLUDE_PREFIX | GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST,
+            null_mut(),
+            null_mut(),
+            &mut size,
+        );
+    }
+    if size == 0 {
+        return None;
+    }
+    let mut data = vec![0u64; (size as usize).div_ceil(8) + 8];
+    let mut len = (data.len() * 8) as u32;
+    let code = unsafe {
+        GetAdaptersAddresses(
+            AF_INET as u32,
+            GAA_FLAG_INCLUDE_PREFIX | GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST,
+            null_mut(),
+            data.as_mut_ptr().cast(),
+            &mut len,
+        )
+    };
+    if code != 0 {
+        return None;
+    }
+    let mut suggestion = CorporateSuggestion {
+        address: source.ipv4,
+        prefix: 24,
+        ..Default::default()
+    };
+    let mut found = false;
+    unsafe {
+        let mut adapter = data.as_ptr().cast::<IP_ADAPTER_ADDRESSES_LH>();
+        while !adapter.is_null() {
+            let item = &*adapter;
+            if item.Anonymous1.Anonymous.IfIndex == source.index {
+                found = true;
+                if !item.DnsSuffix.is_null() {
+                    let mut n = 0usize;
+                    while n < 260 && *item.DnsSuffix.add(n) != 0 {
+                        n += 1;
+                    }
+                    suggestion.dns_suffix =
+                        String::from_utf16_lossy(std::slice::from_raw_parts(item.DnsSuffix, n));
+                }
+                let mut dns = item.FirstDnsServerAddress;
+                while !dns.is_null() && suggestion.dns.len() < 4 {
+                    let entry = &*dns;
+                    if !entry.Address.lpSockaddr.is_null()
+                        && entry.Address.iSockaddrLength as usize >= size_of::<SOCKADDR_IN>()
+                    {
+                        let addr = &*(entry.Address.lpSockaddr as *const SOCKADDR_IN);
+                        if addr.sin_family == AF_INET {
+                            let ip = Ipv4Addr::from(addr.sin_addr.S_un.S_addr.to_ne_bytes());
+                            if !ip.is_unspecified() && !suggestion.dns.contains(&ip) {
+                                suggestion.dns.push(ip);
+                            }
+                        }
+                    }
+                    dns = entry.Next;
+                }
+                let mut unicast = item.FirstUnicastAddress;
+                while !unicast.is_null() {
+                    let entry = &*unicast;
+                    if !entry.Address.lpSockaddr.is_null()
+                        && entry.Address.iSockaddrLength as usize >= size_of::<SOCKADDR_IN>()
+                    {
+                        let addr = &*(entry.Address.lpSockaddr as *const SOCKADDR_IN);
+                        if addr.sin_family == AF_INET {
+                            let ip = Ipv4Addr::from(addr.sin_addr.S_un.S_addr.to_ne_bytes());
+                            if ip == source.ipv4 {
+                                suggestion.prefix = entry.OnLinkPrefixLength;
+                                break;
+                            }
+                        }
+                    }
+                    unicast = entry.Next;
+                }
+                break;
+            }
+            adapter = item.Next;
+        }
+    }
+    if !found {
+        return None;
+    }
+    if let Some(domain) = joined_domain() {
+        suggestion.dns_suffix = domain;
+    }
+    // Cloudflare WARP and similar tools can rewrite adapter DNS to loopback
+    // proxies. Prefer the DHCP-provided nameserver list from the interface's
+    // TCP/IP registry entry when present, then classify internal corporate DNS
+    // separately from public internet resolvers.
+    let registry_dns = registry_dns_servers(source.id);
+    let adapter_dns = suggestion.dns.clone();
+    let effective_dns = if registry_dns.iter().any(|ip| !ip.is_loopback()) {
+        registry_dns
+    } else if adapter_dns.iter().any(|ip| !ip.is_loopback()) {
+        adapter_dns
+    } else {
+        Vec::new()
+    };
+    let (corporate_dns, internet_dns) = split_suggested_dns(effective_dns);
+    suggestion.dns = corporate_dns;
+    suggestion.internet_dns = internet_dns;
+    if let Some(routes) = routes_for(source.index) {
+        suggestion.routes = routes;
+    }
+    Some(suggestion)
+}
+
+pub fn routes_for(index: u32) -> Option<Vec<hotsoul_core::corporate::Ipv4Network>> {
+    let mut table = null_mut();
+    let mut routes = Vec::new();
+    unsafe {
+        if GetIpForwardTable2(AF_INET, &mut table) != 0 || table.is_null() {
+            return None;
+        }
+        let rows =
+            std::slice::from_raw_parts((*table).Table.as_ptr(), (*table).NumEntries as usize);
+        for row in rows {
+            if row.InterfaceIndex != index || row.DestinationPrefix.Prefix.si_family != AF_INET {
+                continue;
+            }
+            let ip = Ipv4Addr::from(
+                row.DestinationPrefix
+                    .Prefix
+                    .Ipv4
+                    .sin_addr
+                    .S_un
+                    .S_addr
+                    .to_ne_bytes(),
+            );
+            if let Some(network) =
+                hotsoul_core::corporate::Ipv4Network::new(ip, row.DestinationPrefix.PrefixLength)
+                && !routes.contains(&network)
+            {
+                routes.push(network);
+            }
+        }
+        FreeMibTable(table.cast());
+    }
+    routes.truncate(16);
+    Some(routes)
+}
+
 pub fn best_source(exclude_index: u32) -> Option<Source> {
     let routes = default_routes();
     let list = sources_with_routes(routes.as_ref());
@@ -389,6 +743,39 @@ pub fn listeners(port: u16) -> Result<Vec<Ipv4Addr>> {
             .collect()
     })
 }
+/// IPv4 TCP listeners bound to `port` (state LISTEN). Used together with UDP
+/// listeners to detect competing DNS relays before Corporate NAT activation.
+pub fn tcp_listeners(port: u16) -> Result<Vec<Ipv4Addr>> {
+    unsafe {
+        let mut size = 0u32;
+        GetTcpTable(null_mut(), &mut size, 0);
+        for _ in 0..3 {
+            let mut data = vec![0u32; (size as usize).div_ceil(4) + 32];
+            size = (data.len() * 4) as u32;
+            let table = data.as_mut_ptr().cast::<MIB_TCPTABLE>();
+            let err = GetTcpTable(table, &mut size, 0);
+            if err == ERROR_INSUFFICIENT_BUFFER {
+                continue;
+            }
+            if err != 0 {
+                return Err("Cannot inspect TCP listeners".into());
+            }
+            let cap = (data.len() * 4).saturating_sub(offset_of!(MIB_TCPTABLE, table))
+                / size_of::<MIB_TCPROW_LH>();
+            let count = ((*table).dwNumEntries as usize).min(cap);
+            let rows = std::slice::from_raw_parts((*table).table.as_ptr(), count);
+            return Ok(rows
+                .iter()
+                .filter(|row| {
+                    row.Anonymous.dwState == 2 && u16::from_be(row.dwLocalPort as u16) == port
+                })
+                .map(|row| Ipv4Addr::from(row.dwLocalAddr.to_ne_bytes()))
+                .collect());
+        }
+    }
+    Err("Cannot inspect TCP listeners".into())
+}
+
 pub fn private_ips(index: u32) -> Vec<Ipv4Addr> {
     addresses()
         .into_iter()
@@ -483,6 +870,33 @@ pub fn restricted() -> bool {
         *guard = Some((Instant::now(), result));
     }
     result
+}
+
+#[test]
+fn suggested_dns_ignores_loopback_and_separates_corporate_resolvers() {
+    assert_eq!(
+        parse_dns_servers("10.0.0.1 10.0.0.2, 172.16.0.1 8.8.8.8 127.0.0.1"),
+        vec![
+            Ipv4Addr::new(10, 0, 0, 1),
+            Ipv4Addr::new(10, 0, 0, 2),
+            Ipv4Addr::new(172, 16, 0, 1),
+            Ipv4Addr::new(8, 8, 8, 8),
+        ]
+    );
+    let (corporate, public) =
+        split_suggested_dns(parse_dns_servers("10.0.0.1 10.0.0.2 172.16.0.1 8.8.8.8"));
+    assert_eq!(
+        corporate,
+        vec![
+            Ipv4Addr::new(10, 0, 0, 1),
+            Ipv4Addr::new(10, 0, 0, 2),
+            Ipv4Addr::new(172, 16, 0, 1),
+        ]
+    );
+    assert_eq!(public, vec![Ipv4Addr::new(8, 8, 8, 8)]);
+    let (corporate, public) = split_suggested_dns(vec![Ipv4Addr::new(1, 1, 1, 1)]);
+    assert_eq!(corporate, vec![Ipv4Addr::new(1, 1, 1, 1)]);
+    assert!(public.is_empty());
 }
 
 #[test]

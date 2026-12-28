@@ -13,6 +13,11 @@
 # Local diagnostics, screenshots, installers and runtime state
 /*.png
 *.log
+/build.out
+corporate.ini
+corporate.rules
+router.rules
+ics.rules
 *.etl
 *.pcap
 *.pcapng

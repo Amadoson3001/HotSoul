@@ -1,7 +1,10 @@
 //! Only store hardware identities. Never reuse a saved IPv4 address.
 use super::{direct::format_mac, network::Result};
-use hotsoul_core::gateway::{Limits, Mac};
-use std::collections::BTreeMap;
+use hotsoul_core::{
+    corporate::{CorporateAccess, config::normalize_domain},
+    gateway::{Limits, Mac},
+};
+use std::collections::{BTreeMap, HashSet};
 
 pub fn mac(raw: &str) -> Option<Mac> {
     let mut parts = raw.split([':', '-']);
@@ -90,6 +93,94 @@ impl Rules {
         Ok(())
     }
 }
+/// Per-MAC corporate access overrides scoped to one corporate profile
+/// (`corporate.rules`). A missing, corrupted or mismatched file never grants
+/// corporate access.
+#[derive(Default, Clone, Debug)]
+pub struct CorporateRules {
+    pub profile: String,
+    pub entries: BTreeMap<Mac, CorporateAccess>,
+}
+impl CorporateRules {
+    fn path() -> std::path::PathBuf {
+        crate::config::Config::names_path().with_file_name("corporate.rules")
+    }
+    pub fn load(domain: &str) -> Result<Self> {
+        let profile =
+            normalize_domain(domain).map_err(|e| -> Box<dyn std::error::Error> { e.into() })?;
+        match std::fs::read_to_string(Self::path()) {
+            Ok(s) => Self::parse(&profile, &s),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Self {
+                profile,
+                entries: BTreeMap::new(),
+            }),
+            Err(e) => Err(e.into()),
+        }
+    }
+    pub fn parse(profile: &str, text: &str) -> Result<Self> {
+        let profile =
+            normalize_domain(profile).map_err(|e| -> Box<dyn std::error::Error> { e.into() })?;
+        let mut lines = text.lines().filter(|line| !line.trim().is_empty());
+        let header = lines.next().ok_or("Missing corporate rules profile.")?;
+        let Some(header_profile) = header.trim().strip_prefix("profile ") else {
+            return Err("Invalid corporate rules header.".into());
+        };
+        let header_profile = normalize_domain(header_profile)
+            .map_err(|e| -> Box<dyn std::error::Error> { e.into() })?;
+        if header_profile != profile {
+            // Permissions are scoped to the relevant corporate profile.
+            return Ok(Self {
+                profile,
+                entries: BTreeMap::new(),
+            });
+        }
+        let mut out = Self {
+            profile,
+            entries: BTreeMap::new(),
+        };
+        for line in lines {
+            let parts: Vec<_> = line.split_whitespace().collect();
+            let [id, access] = parts.as_slice() else {
+                return Err("Invalid corporate device permission.".into());
+            };
+            let id = mac(id).ok_or("Invalid saved MAC.")?;
+            let access =
+                CorporateAccess::parse(access).ok_or("Invalid corporate access permission.")?;
+            if out.entries.insert(id, access).is_some() {
+                return Err("Duplicate corporate device permission.".into());
+            }
+        }
+        Ok(out)
+    }
+    pub fn encode(&self) -> String {
+        use std::fmt::Write;
+        let mut text = format!("profile {}\n", self.profile);
+        for (id, access) in &self.entries {
+            writeln!(text, "{} {}", format_mac(*id), access.as_str()).unwrap();
+        }
+        text
+    }
+    pub fn save(&self) -> Result<()> {
+        crate::config::save_local(&Self::path(), &self.encode())?;
+        Ok(())
+    }
+    pub fn set(&mut self, mac: Mac, access: CorporateAccess) {
+        self.entries.insert(mac, access);
+    }
+    pub fn forget_offline(&mut self, online: &HashSet<Mac>) -> Vec<Mac> {
+        let offline: Vec<Mac> = self
+            .entries
+            .keys()
+            .copied()
+            .filter(|mac| !online.contains(mac))
+            .collect();
+        for mac in &offline {
+            self.entries.remove(mac);
+        }
+        offline
+    }
+}
+
 #[test]
 fn persistent_rules_validate_before_restore() {
     let text = "approval\n02:00:00:00:00:01 -1 0 10 500 22 6\n";
@@ -103,4 +194,46 @@ fn persistent_rules_validate_before_restore() {
     }
     assert!(Rules::parse(&text.replace("500 22", "500 24")).is_err());
     assert!(Rules::parse(&text.repeat(2)).is_err());
+}
+
+#[test]
+fn corporate_rules_are_scoped_and_strict() {
+    let mac = "02:00:00:00:00:01";
+    let parse_mac = |value| crate::platform::policies::mac(value).unwrap();
+    let mut rules =
+        CorporateRules::parse("corp.example.com", "profile corp.example.com\n").unwrap();
+    rules.set(parse_mac(mac), CorporateAccess::Corporate);
+    rules.set(
+        parse_mac("02:00:00:00:00:02"),
+        CorporateAccess::InternetOnly,
+    );
+    let encoded = rules.encode();
+    assert_eq!(
+        CorporateRules::parse("corp.example.com", &encoded)
+            .unwrap()
+            .encode(),
+        encoded
+    );
+    // A different corporate profile must not inherit permissions.
+    let other = CorporateRules::parse("other.example.com", &encoded).unwrap();
+    assert!(other.entries.is_empty());
+    // Corrupted or profile-less files are rejected, never treated as grants.
+    for invalid in [
+        "",
+        "corporate\n",
+        "profile corp.example.com\n02:00:00:00:00:01 maybe\n",
+        "profile corp.example.com\n02:00:00:00:00:01 corporate\n02:00:00:00:00:01 corporate\n",
+    ] {
+        assert!(
+            CorporateRules::parse("corp.example.com", invalid).is_err(),
+            "{invalid:?}"
+        );
+    }
+    let mut online = HashSet::new();
+    online.insert(parse_mac("02:00:00:00:00:01"));
+    assert_eq!(
+        rules.forget_offline(&online),
+        vec![parse_mac("02:00:00:00:00:02")]
+    );
+    assert_eq!(rules.entries.len(), 1);
 }
