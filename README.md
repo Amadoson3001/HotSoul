@@ -130,6 +130,10 @@ The Active Directory service matrix for Corporate devices is DNS 53 TCP/UDP, Ker
 
 ### Files and diagnostics
 
+If Ethernet reaches AD but public sites work only through Cloudflare WARP, connect WARP, leave Ethernet selected, and enable **Use Cloudflare WARP for internet traffic** in Corporate NAT settings. Save before starting the hotspot. This option defaults to off. It requires one active WARP adapter separate from the selected corporate adapter.
+
+HotSoul keeps corporate DNS, domain controllers, protected networks and approved resources on the selected adapter. Permitted public TCP and UDP traffic and guest DNS use WARP. If the tunnel disappears, internet traffic pauses until the same adapter returns. The **WARP on** indicator reports adapter availability only. Device permissions still apply.
+
 Corporate settings use `%LOCALAPPDATA%\HotSoul\corporate.ini` and permissions use `%LOCALAPPDATA%\HotSoul\corporate.rules`. Both are written atomically; saved configuration is validated before activation. Corrupted or missing files never grant corporate access, and permissions from a different corporate profile are ignored. Existing `config.ini`, `router.rules` and `ics.rules` settings are preserved. No Active Directory passwords or credentials are stored.
 
 HotSoul treats every approved resource network as protected, including public IP ranges. Guests cannot reach these resources or use them as internet DNS resolvers. Corporate devices can use the configured ports and any separately authorized domain controller or DNS services. The gateway DNS relay accepts exactly one question per request.

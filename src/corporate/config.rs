@@ -194,6 +194,7 @@ pub struct CorporateConfig {
     pub dynamic_rpc_end: u16,
     pub default_access: CorporateAccess,
     pub default_blocked: bool,
+    pub warp_internet: bool,
     pub corporate_public_dns: bool,
     pub protect_internal_networks: bool,
     pub prevent_guest_corporate_dns: bool,
@@ -213,6 +214,7 @@ impl Default for CorporateConfig {
             dynamic_rpc_end: DEFAULT_DYNAMIC_RPC_END,
             default_access: CorporateAccess::InternetOnly,
             default_blocked: false,
+            warp_internet: false,
             corporate_public_dns: false,
             protect_internal_networks: true,
             prevent_guest_corporate_dns: true,
@@ -508,6 +510,10 @@ impl CorporateConfig {
             },
         );
         line(
+            "warp_internet",
+            if self.warp_internet { "true" } else { "false" },
+        );
+        line(
             "corporate_public_dns",
             if self.corporate_public_dns {
                 "true"
@@ -600,6 +606,7 @@ impl CorporateConfig {
                     }
                 }
                 "default_blocked" => cfg.default_blocked = parse_bool(value, number)?,
+                "warp_internet" => cfg.warp_internet = parse_bool(value, number)?,
                 "corporate_public_dns" => cfg.corporate_public_dns = parse_bool(value, number)?,
                 "protect_internal_networks" => {
                     cfg.protect_internal_networks = parse_bool(value, number)?
@@ -705,6 +712,7 @@ mod tests {
             dynamic_rpc_end: 65535,
             default_access: CorporateAccess::InternetOnly,
             default_blocked: false,
+            warp_internet: false,
             corporate_public_dns: false,
             protect_internal_networks: true,
             prevent_guest_corporate_dns: true,
@@ -729,6 +737,13 @@ mod tests {
         let mut config = sample();
         let text = config.serialize();
         assert_eq!(CorporateConfig::parse(&text).unwrap(), config);
+        assert!(
+            !CorporateConfig::parse(&text.replace("warp_internet=false", ""))
+                .unwrap()
+                .warp_internet
+        );
+        config.warp_internet = true;
+        assert_eq!(CorporateConfig::parse(&config.serialize()).unwrap(), config);
         config.domain = "corp..example".into();
         assert!(config.validate().is_err());
         config = sample();

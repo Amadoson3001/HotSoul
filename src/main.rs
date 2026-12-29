@@ -10,9 +10,11 @@ mod portable;
 mod qr;
 #[cfg(windows)]
 use platform::{network, tray, verify};
-use slint::{ComponentHandle, LogicalSize, Timer, TimerMode};
+use slint::{
+    ComponentHandle, LogicalSize, Model, ModelRc, SharedString, Timer, TimerMode, VecModel,
+};
 use std::time::{Duration, Instant};
-slint::slint! { #[edition = "1.19"] export { Dashboard, Client, UplinkInfo, Portable } from "ui/dashboard.slint"; }
+slint::slint! { #[edition = "1.19"] export { Dashboard, Client, UplinkInfo, Portable, ApprovedResourceRow, SavedDevice } from "ui/dashboard.slint"; }
 
 const COMPACT_W: f32 = 376.0;
 const WINDOW_H: f32 = 640.0;
@@ -305,47 +307,86 @@ fn parse_ip_list(raw: &str, label: &str) -> Result<Vec<std::net::Ipv4Addr>, Stri
         .collect()
 }
 
+fn parse_approved_rows(
+    rows: &[(String, String)],
+) -> Result<Vec<hotsoul_core::corporate::ApprovedResource>, String> {
+    let mut approved_resources = Vec::new();
+    for (network_raw, ports_raw) in rows {
+        let network_raw = network_raw.trim();
+        let ports_raw = ports_raw.trim();
+        if network_raw.is_empty() && ports_raw.is_empty() {
+            continue;
+        }
+        if network_raw.is_empty() {
+            return Err("Approved resource needs a network in CIDR notation.".to_string());
+        }
+        let network = network_raw.parse::<hotsoul_core::corporate::Ipv4Network>()?;
+        let mut ports = Vec::new();
+        for part in ports_raw.split(['+', ',', ';', ' ', '\t', ':']) {
+            let part = part.trim();
+            if part.is_empty() {
+                continue;
+            }
+            let port: u16 = part
+                .parse()
+                .map_err(|_| format!("Invalid approved resource port: {part}"))?;
+            if port == 0 {
+                return Err("Approved resource ports must be 1-65535.".to_string());
+            }
+            ports.push(port);
+        }
+        approved_resources.push(hotsoul_core::corporate::ApprovedResource::new(
+            network, ports,
+        ));
+    }
+    Ok(approved_resources)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn corporate_from_fields(
     domain: &str,
-    dns1: &str,
-    dns2: &str,
+    dns_rows: &[String],
     dcs: &str,
     protected: &str,
     internet_dns: &str,
-    approved: &str,
+    approved_rows: &[(String, String)],
+    rpc_start: &str,
+    rpc_end: &str,
     public_dns: bool,
     default_blocked: bool,
     protect_internal: bool,
     prevent_guest: bool,
     stop_on_failure: bool,
 ) -> Result<hotsoul_core::corporate::CorporateConfig, String> {
-    let dns_raw = if dns2.trim().is_empty() {
-        dns1.to_string()
-    } else {
-        format!("{dns1}, {dns2}")
-    };
-    let dns_servers = parse_ip_list(&dns_raw, "corporate DNS")?;
+    let mut dns_servers = Vec::new();
+    for raw in dns_rows {
+        let value = raw.trim();
+        if value.is_empty() {
+            continue;
+        }
+        let address = value
+            .parse::<std::net::Ipv4Addr>()
+            .map_err(|_| format!("Invalid corporate DNS address: {value}"))?;
+        if !dns_servers.contains(&address) {
+            dns_servers.push(address);
+        }
+    }
     let domain_controllers = parse_ip_list(dcs, "domain controller")?;
     let protected_networks = split_list(protected)
         .map(|value| value.parse::<hotsoul_core::corporate::Ipv4Network>())
         .collect::<Result<Vec<_>, _>>()?;
     let internet_dns = parse_ip_list(internet_dns, "internet-only DNS")?;
-    let mut approved_resources = Vec::new();
-    for value in split_list(approved) {
-        if value.contains('|') {
-            approved_resources.push(
-                value
-                    .parse::<hotsoul_core::corporate::ApprovedResource>()
-                    .map_err(|error| format!("Invalid approved resource: {error}"))?,
-            );
-        } else {
-            let network = value.parse::<hotsoul_core::corporate::Ipv4Network>()?;
-            approved_resources.push(hotsoul_core::corporate::ApprovedResource::new(
-                network,
-                Vec::new(),
-            ));
-        }
+    let approved_resources = parse_approved_rows(approved_rows)?;
+    let dynamic_rpc_start = rpc_start
+        .trim()
+        .parse::<u16>()
+        .map_err(|_| "Dynamic RPC start port must be 1024-65535.".to_string())?;
+    let dynamic_rpc_end = rpc_end
+        .trim()
+        .parse::<u16>()
+        .map_err(|_| "Dynamic RPC end port must be 1024-65535.".to_string())?;
+    if dynamic_rpc_start < 1024 || dynamic_rpc_end < dynamic_rpc_start || dynamic_rpc_end == 0 {
+        return Err("Dynamic RPC range must be 1024-65535 with start no higher than end.".into());
     }
     let config = hotsoul_core::corporate::CorporateConfig {
         domain: domain.trim().trim_end_matches('.').to_ascii_lowercase(),
@@ -354,13 +395,15 @@ fn corporate_from_fields(
         protected_networks,
         internet_dns,
         approved_resources,
+        dynamic_rpc_start,
+        dynamic_rpc_end,
         default_access: hotsoul_core::corporate::CorporateAccess::InternetOnly,
         default_blocked,
+        warp_internet: false,
         corporate_public_dns: public_dns,
         protect_internal_networks: protect_internal,
         prevent_guest_corporate_dns: prevent_guest,
         stop_on_enforcement_failure: stop_on_failure,
-        ..Default::default()
     };
     config.validate()?;
     Ok(config)
@@ -368,22 +411,12 @@ fn corporate_from_fields(
 
 fn set_corporate_fields(ui: &Dashboard, config: &hotsoul_core::corporate::CorporateConfig) {
     ui.set_corp_domain(config.domain.clone().into());
-    ui.set_corp_dns_primary(
-        config
-            .dns_servers
-            .first()
-            .map(ToString::to_string)
-            .unwrap_or_default()
-            .into(),
-    );
-    ui.set_corp_dns_secondary(
-        config
-            .dns_servers
-            .get(1)
-            .map(ToString::to_string)
-            .unwrap_or_default()
-            .into(),
-    );
+    let dns_rows: Vec<SharedString> = config
+        .dns_servers
+        .iter()
+        .map(|address| address.to_string().into())
+        .collect();
+    ui.set_corp_dns_list(ModelRc::new(VecModel::from(dns_rows)));
     ui.set_corp_dcs(
         config
             .domain_controllers
@@ -411,20 +444,174 @@ fn set_corporate_fields(ui: &Dashboard, config: &hotsoul_core::corporate::Corpor
             .join(", ")
             .into(),
     );
-    ui.set_corp_approved(
-        config
-            .approved_resources
-            .iter()
-            .map(ToString::to_string)
-            .collect::<Vec<_>>()
-            .join(", ")
-            .into(),
-    );
+    let approved_rows: Vec<ApprovedResourceRow> = config
+        .approved_resources
+        .iter()
+        .map(|resource| ApprovedResourceRow {
+            network: resource.network.to_string().into(),
+            ports: resource
+                .ports
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .join("+")
+                .into(),
+        })
+        .collect();
+    ui.set_corp_approved_list(ModelRc::new(VecModel::from(approved_rows)));
+    ui.set_corp_rpc_start(config.dynamic_rpc_start.to_string().into());
+    ui.set_corp_rpc_end(config.dynamic_rpc_end.to_string().into());
+    ui.set_corp_warp_internet(config.warp_internet);
     ui.set_corp_public_dns(config.corporate_public_dns);
     ui.set_corp_default_blocked(config.default_blocked);
     ui.set_corp_protect_internal(config.protect_internal_networks);
     ui.set_corp_prevent_guest_dns(config.prevent_guest_corporate_dns);
     ui.set_corp_stop_on_failure(config.stop_on_enforcement_failure);
+}
+
+fn bind_corporate_list_editing(ui: &Dashboard) {
+    let weak = ui.as_weak();
+    ui.on_corp_dns_add(move || {
+        let Some(u) = weak.upgrade() else { return };
+        let model = u.get_corp_dns_list();
+        if let Some(rows) = model.as_any().downcast_ref::<VecModel<SharedString>>() {
+            rows.push(SharedString::new());
+        } else {
+            let mut items: Vec<SharedString> = model.iter().collect();
+            items.push(SharedString::new());
+            u.set_corp_dns_list(ModelRc::new(VecModel::from(items)));
+        }
+    });
+    let weak = ui.as_weak();
+    ui.on_corp_dns_remove(move |index| {
+        let Some(u) = weak.upgrade() else { return };
+        if index < 0 {
+            return;
+        }
+        let index = index as usize;
+        let model = u.get_corp_dns_list();
+        if let Some(rows) = model.as_any().downcast_ref::<VecModel<SharedString>>() {
+            if index < rows.row_count() {
+                let _ = rows.remove(index);
+            }
+        } else {
+            let mut items: Vec<SharedString> = model.iter().collect();
+            if index < items.len() {
+                items.remove(index);
+                u.set_corp_dns_list(ModelRc::new(VecModel::from(items)));
+            }
+        }
+    });
+    let weak = ui.as_weak();
+    ui.on_corp_dns_edit(move |index, value| {
+        let Some(u) = weak.upgrade() else { return };
+        if index < 0 {
+            return;
+        }
+        let index = index as usize;
+        let model = u.get_corp_dns_list();
+        if let Some(rows) = model.as_any().downcast_ref::<VecModel<SharedString>>() {
+            if index < rows.row_count() {
+                rows.set_row_data(index, value);
+            }
+        } else {
+            let mut items: Vec<SharedString> = model.iter().collect();
+            if let Some(slot) = items.get_mut(index) {
+                *slot = value;
+                u.set_corp_dns_list(ModelRc::new(VecModel::from(items)));
+            }
+        }
+    });
+    let weak = ui.as_weak();
+    ui.on_corp_approved_add(move || {
+        let Some(u) = weak.upgrade() else { return };
+        let row = ApprovedResourceRow {
+            network: SharedString::new(),
+            ports: SharedString::new(),
+        };
+        let model = u.get_corp_approved_list();
+        if let Some(rows) = model
+            .as_any()
+            .downcast_ref::<VecModel<ApprovedResourceRow>>()
+        {
+            rows.push(row);
+        } else {
+            let mut items: Vec<ApprovedResourceRow> = model.iter().collect();
+            items.push(row);
+            u.set_corp_approved_list(ModelRc::new(VecModel::from(items)));
+        }
+    });
+    let weak = ui.as_weak();
+    ui.on_corp_approved_remove(move |index| {
+        let Some(u) = weak.upgrade() else { return };
+        if index < 0 {
+            return;
+        }
+        let index = index as usize;
+        let model = u.get_corp_approved_list();
+        if let Some(rows) = model
+            .as_any()
+            .downcast_ref::<VecModel<ApprovedResourceRow>>()
+        {
+            if index < rows.row_count() {
+                let _ = rows.remove(index);
+            }
+        } else {
+            let mut items: Vec<ApprovedResourceRow> = model.iter().collect();
+            if index < items.len() {
+                items.remove(index);
+                u.set_corp_approved_list(ModelRc::new(VecModel::from(items)));
+            }
+        }
+    });
+    let weak = ui.as_weak();
+    ui.on_corp_approved_network_edit(move |index, value| {
+        let Some(u) = weak.upgrade() else { return };
+        if index < 0 {
+            return;
+        }
+        let index = index as usize;
+        let model = u.get_corp_approved_list();
+        if let Some(rows) = model
+            .as_any()
+            .downcast_ref::<VecModel<ApprovedResourceRow>>()
+        {
+            if let Some(mut row) = rows.row_data(index) {
+                row.network = value;
+                rows.set_row_data(index, row);
+            }
+        } else {
+            let mut items: Vec<ApprovedResourceRow> = model.iter().collect();
+            if let Some(row) = items.get_mut(index) {
+                row.network = value;
+                u.set_corp_approved_list(ModelRc::new(VecModel::from(items)));
+            }
+        }
+    });
+    let weak = ui.as_weak();
+    ui.on_corp_approved_ports_edit(move |index, value| {
+        let Some(u) = weak.upgrade() else { return };
+        if index < 0 {
+            return;
+        }
+        let index = index as usize;
+        let model = u.get_corp_approved_list();
+        if let Some(rows) = model
+            .as_any()
+            .downcast_ref::<VecModel<ApprovedResourceRow>>()
+        {
+            if let Some(mut row) = rows.row_data(index) {
+                row.ports = value;
+                rows.set_row_data(index, row);
+            }
+        } else {
+            let mut items: Vec<ApprovedResourceRow> = model.iter().collect();
+            if let Some(row) = items.get_mut(index) {
+                row.ports = value;
+                u.set_corp_approved_list(ModelRc::new(VecModel::from(items)));
+            }
+        }
+    });
 }
 
 fn snapshot(ui: &impl ComponentHandle, path: &str) {
@@ -489,28 +676,38 @@ fn work_area() -> Option<(i32, i32, i32, i32)> {
     ))
 }
 
-fn run() -> Result<(), slint::PlatformError> {
-    let args: Vec<String> = std::env::args().collect();
-    let mut explicit_data_dir = false;
+fn resolve_data_directory(
+    args: &[String],
+    interactive_user_directory: Option<&std::path::Path>,
+    local_app_data: Option<&std::path::Path>,
+) -> Option<std::path::PathBuf> {
     if let Some(directory) = args.iter().find_map(|arg| arg.strip_prefix("--data-dir=")) {
         let directory = directory.trim_matches('"');
         if !directory.is_empty() && std::path::Path::new(directory).is_absolute() {
-            hotsoul_core::corporate::set_default_directory(std::path::PathBuf::from(directory));
-            explicit_data_dir = true;
+            return Some(std::path::PathBuf::from(directory));
         }
     }
+    let interactive = interactive_user_directory?;
+    let current = local_app_data.map(|root| root.join("HotSoul"));
+    (current.as_deref() != Some(interactive)).then(|| interactive.to_path_buf())
+}
+
+fn run() -> Result<(), slint::PlatformError> {
+    let args: Vec<String> = std::env::args().collect();
+    // If HotSoul was launched as a different elevated admin account, use the
+    // interactive desktop user's settings/rules directory unless --data-dir
+    // was explicitly passed by the launcher.
     #[cfg(windows)]
-    if !explicit_data_dir {
-        // If HotSoul was launched as a different elevated admin account, use
-        // the interactive desktop user's settings/rules directory.
-        if let Some(directory) = platform::adapter::interactive_user_data_directory() {
-            let current = std::env::var_os("LOCALAPPDATA")
-                .map(std::path::PathBuf::from)
-                .map(|root| root.join("HotSoul"));
-            if current.as_deref() != Some(directory.as_path()) {
-                hotsoul_core::corporate::set_default_directory(directory);
-            }
-        }
+    let interactive_user_directory = platform::adapter::interactive_user_data_directory();
+    #[cfg(not(windows))]
+    let interactive_user_directory: Option<std::path::PathBuf> = None;
+    let local_app_data = std::env::var_os("LOCALAPPDATA").map(std::path::PathBuf::from);
+    if let Some(directory) = resolve_data_directory(
+        &args,
+        interactive_user_directory.as_deref(),
+        local_app_data.as_deref(),
+    ) {
+        hotsoul_core::corporate::set_default_directory(directory);
     }
     if std::env::args().nth(1).as_deref() == Some("--core-check") {
         let Some(report) = hotsoul_core::self_check() else {
@@ -620,9 +817,10 @@ fn run() -> Result<(), slint::PlatformError> {
     let report = ui.as_weak();
     ui.on_copy_report(move ||{
         let Some(u)=report.upgrade() else {return false};
-        let text=format!("HotSoul {}\nAdmin {} / Npcap {} / ICS restricted {}\nSharing {} / Direct {} / Router {} / Corporate {}\nHealth {} / DHCP {} / Uptime {} seconds\nCorporate running {} / Windows filters installed {} / DNS {} / discovery {} / DCs {} / DNS isolation and IPv6 protection unverified\nCorporate DNS listener conflicts {} / subnet overlap {}\nCorporate devices {} / internet-only {} / blocked {}\n{}",
+        let text=format!("HotSoul {}\nAdmin {} / Npcap {} / ICS restricted {}\nSharing {} / Direct {} / Router {} / Corporate {}\nHealth {} / DHCP {} / Uptime {} seconds\nCorporate running {} / Windows filters installed {} / DNS {} / discovery {} / DCs {} / DNS isolation and IPv6 protection unverified\nCorporate saved rules rejected {} / route warning {} / DNS error {}\nCorporate DNS listener conflicts {} / subnet overlap {}\nCorporate devices {} / internet-only {} / blocked {}\n{}",
             env!("CARGO_PKG_VERSION"),u.get_admin(),u.get_npcap(),u.get_restricted(),u.get_sharing(),u.get_direct(),u.get_custom(),u.get_corporate(),u.get_health(),u.get_dhcp_provider(),u.get_uptime(),
             u.get_corp_running(),u.get_corp_enforced(),u.get_corp_dns_status(),u.get_corp_discovery_status(),u.get_corp_dc_status(),
+            u.get_corp_rules_rejected(),u.get_corp_route_warning(),u.get_corp_dns_error(),
             u.get_corp_dns_conflicts(),u.get_corp_subnet_overlap(),
             u.get_corp_corporate_count(),u.get_corp_internet_count(),u.get_corp_blocked_count(),u.get_session());
         u.invoke_copy_text(text.into())
@@ -766,17 +964,35 @@ fn run() -> Result<(), slint::PlatformError> {
         }
         ui.set_corp_internet_dns(cfg.dns.clone().into());
         match hotsoul_core::corporate::CorporateConfig::load() {
-            Ok(config) => set_corporate_fields(&ui, &config),
+            Ok(config) => {
+                set_corporate_fields(&ui, &config);
+                #[cfg(windows)]
+                if let Err(error) = platform::policies::CorporateRules::load(&config.domain) {
+                    ui.set_corp_rules_rejected(true);
+                    ui.set_corp_status(
+                        "Saved corporate rules invalid. Internet-only defaults apply.".into(),
+                    );
+                    diagnostics::append_log(
+                        "corporate.log",
+                        &format!("startup rejected saved corporate rules: {error}"),
+                    );
+                }
+            }
             Err(error) => {
                 if hotsoul_core::corporate::CorporateConfig::path().exists() {
                     ui.set_corp_status(
                         format!("Saved corporate configuration invalid: {error}").into(),
+                    );
+                    diagnostics::append_log(
+                        "corporate.log",
+                        &format!("startup rejected saved corporate configuration: {error}"),
                     );
                 }
             }
         }
         *last_saved_cfg.borrow_mut() = Some(cfg);
     }
+    bind_corporate_list_editing(&ui);
     let corporate_state = ui.as_weak();
     ui.on_save_corporate(move || {
         let Some(u) = corporate_state.upgrade() else {
@@ -786,21 +1002,35 @@ fn run() -> Result<(), slint::PlatformError> {
             u.set_corp_status("Turn off sharing to change corporate settings.".into());
             return;
         }
+        let dns_rows: Vec<String> = u
+            .get_corp_dns_list()
+            .iter()
+            .map(|value| value.to_string())
+            .collect();
+        let approved_rows: Vec<(String, String)> = u
+            .get_corp_approved_list()
+            .iter()
+            .map(|row| (row.network.to_string(), row.ports.to_string()))
+            .collect();
         let built = corporate_from_fields(
             u.get_corp_domain().as_str(),
-            u.get_corp_dns_primary().as_str(),
-            u.get_corp_dns_secondary().as_str(),
+            &dns_rows,
             u.get_corp_dcs().as_str(),
             u.get_corp_protected().as_str(),
             u.get_corp_internet_dns().as_str(),
-            u.get_corp_approved().as_str(),
+            &approved_rows,
+            u.get_corp_rpc_start().as_str(),
+            u.get_corp_rpc_end().as_str(),
             u.get_corp_public_dns(),
             u.get_corp_default_blocked(),
             u.get_corp_protect_internal(),
             u.get_corp_prevent_guest_dns(),
             u.get_corp_stop_on_failure(),
         );
-        match built {
+        match built.map(|mut config| {
+            config.warp_internet = u.get_corp_warp_internet();
+            config
+        }) {
             Ok(config) => match config.save() {
                 Ok(()) => u.set_corp_status(
                     "Corporate settings saved. Review and Save is required before starting.".into(),
@@ -837,14 +1067,18 @@ fn run() -> Result<(), slint::PlatformError> {
                         .into(),
                 );
             }
-            let mut dns = suggestion.dns.into_iter();
-            if let Some(primary) = dns.next() {
-                u.set_corp_dns_primary(primary.to_string().into());
-                u.set_corp_dns_secondary(dns.next().map(|ip| ip.to_string()).unwrap_or_default().into());
+            if !suggestion.dns.is_empty() {
+                let rows: Vec<SharedString> = suggestion
+                    .dns
+                    .iter()
+                    .map(|address| address.to_string().into())
+                    .collect();
+                u.set_corp_dns_list(ModelRc::new(VecModel::from(rows)));
             }
             let mut networks: Vec<hotsoul_core::corporate::Ipv4Network> = suggestion
                 .routes
-                .into_iter()
+                .iter()
+                .copied()
                 .filter(|network| {
                     let address = network.network();
                     network.prefix() <= 30
@@ -890,7 +1124,51 @@ fn run() -> Result<(), slint::PlatformError> {
             {
                 u.set_corp_internet_dns(config.to_string().into());
             }
-            u.set_corp_status("Suggested from adapter. Review fields, domain controllers and internet DNS before saving.".into());
+            let domain = u.get_corp_domain().trim().to_string();
+            let dns: Vec<std::net::Ipv4Addr> = u
+                .get_corp_dns_list()
+                .iter()
+                .filter_map(|value| value.trim().parse().ok())
+                .collect();
+            let discovered = if !domain.is_empty() && !dns.is_empty() {
+                platform::corporate_diag::discover_domain_controllers(
+                    &domain,
+                    &dns,
+                    hotsoul_core::gateway::Uplink {
+                        ip: source.ipv4,
+                        index: source.index,
+                    },
+                )
+            } else {
+                Vec::new()
+            };
+            if !discovered.is_empty() {
+                u.set_corp_dcs(
+                    discovered
+                        .iter()
+                        .map(ToString::to_string)
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                        .into(),
+                );
+                u.set_corp_status(
+                    format!(
+                        "Suggested from adapter. Discovered {} domain controller(s) via SRV; review before saving.",
+                        discovered.len()
+                    )
+                    .into(),
+                );
+            } else if !domain.is_empty() && !dns.is_empty() {
+                u.set_corp_status(
+                    "Suggested from adapter. SRV discovery found no domain controllers; enter them manually."
+                        .into(),
+                );
+            } else {
+                u.set_corp_status(
+                    "Suggested from adapter. Review fields, domain controllers and internet DNS before saving."
+                        .into(),
+                );
+            }
         });
     }
     #[cfg(not(windows))]
@@ -1681,12 +1959,22 @@ fn run() -> Result<(), slint::PlatformError> {
                     click(&u, 680., 321.);
                     assert!(u.get_draft_corporate() && u.get_draft_custom());
                     u.set_corp_domain("corp.example.com".into());
-                    u.set_corp_dns_primary("10.10.0.10".into());
-                    u.set_corp_dns_secondary("10.10.0.11".into());
+                    u.set_corp_dns_list(ModelRc::new(VecModel::from(vec![
+                        SharedString::from("10.10.0.10"),
+                        SharedString::from("10.10.0.11"),
+                        SharedString::from("10.10.0.12"),
+                    ])));
                     u.set_corp_dcs("10.10.0.10, 10.10.0.11".into());
                     u.set_corp_protected("10.10.0.0/16".into());
                     u.set_corp_internet_dns("1.1.1.1".into());
-                    u.set_corp_approved("10.10.30.0/24".into());
+                    u.set_corp_approved_list(ModelRc::new(VecModel::from(vec![
+                        ApprovedResourceRow {
+                            network: "10.10.30.0/24".into(),
+                            ports: "443+445".into(),
+                        },
+                    ])));
+                    u.set_corp_rpc_start("49152".into());
+                    u.set_corp_rpc_end("65535".into());
                     u.set_corp_status("Saved".into());
                     snapshot(&u, "corporate-settings.png");
                     u.set_corp_status("Example invalid setting".into());
@@ -1783,15 +2071,70 @@ fn run() -> Result<(), slint::PlatformError> {
 }
 
 #[test]
+fn data_directory_resolution_prefers_cli_then_interactive_profile() {
+    let root = std::env::temp_dir().join("hotsoul-data-dir-resolution-test");
+    let explicit = root.join("explicit");
+    let interactive = root.join("HotSoul");
+    let admin_local = root.join("admin-profile");
+    let explicit_args = vec![
+        "HotSoul".to_string(),
+        format!("--data-dir=\"{}\"", explicit.display()),
+    ];
+    assert_eq!(
+        resolve_data_directory(
+            &explicit_args,
+            Some(interactive.as_path()),
+            Some(admin_local.as_path())
+        ),
+        Some(explicit.clone())
+    );
+    // Relative or empty CLI values are ignored in favor of the interactive
+    // desktop profile when the elevated profile differs.
+    for invalid in ["--data-dir=relative/path", "--data-dir=\"\"", "--data-dir="] {
+        let args = vec!["HotSoul".to_string(), invalid.to_string()];
+        assert_eq!(
+            resolve_data_directory(
+                &args,
+                Some(interactive.as_path()),
+                Some(admin_local.as_path())
+            ),
+            Some(interactive.clone()),
+            "{invalid}"
+        );
+    }
+    // Same profile as the elevated process needs no override.
+    assert_eq!(
+        resolve_data_directory(&[], Some(interactive.as_path()), Some(root.as_path())),
+        None
+    );
+    // Missing LOCALAPPDATA still uses a discovered interactive profile.
+    assert_eq!(
+        resolve_data_directory(&[], Some(interactive.as_path()), None),
+        Some(interactive.clone())
+    );
+    assert_eq!(
+        resolve_data_directory(&[], None, Some(admin_local.as_path())),
+        None
+    );
+}
+
+#[test]
 fn corporate_settings_build_validated_profile() {
+    let dns_rows = vec![
+        "10.10.20.20".to_string(),
+        "10.10.20.220".to_string(),
+        "172.16.32.60".to_string(),
+    ];
+    let approved_rows = vec![("10.10.30.0/24".to_string(), "443+445".to_string())];
     let config = corporate_from_fields(
         "Corp.Example.com.",
-        "10.10.0.10",
-        "10.10.0.11",
+        &dns_rows,
         "10.10.0.10, 10.10.0.11",
         "10.10.0.0/16, 203.0.113.0/24",
         "1.1.1.1, 8.8.8.8",
-        "10.10.30.0/24|443+445",
+        &approved_rows,
+        "49152",
+        "65535",
         true,
         true,
         true,
@@ -1800,7 +2143,9 @@ fn corporate_settings_build_validated_profile() {
     )
     .unwrap();
     assert_eq!(config.domain, "corp.example.com");
-    assert_eq!(config.dns_servers.len(), 2);
+    assert_eq!(config.dns_servers.len(), 3);
+    assert_eq!(config.dynamic_rpc_start, 49152);
+    assert_eq!(config.dynamic_rpc_end, 65535);
     assert_eq!(config.approved_resources[0].ports, vec![443, 445]);
     assert!(config.default_blocked);
     assert!(config.corporate_public_dns);
@@ -1846,12 +2191,13 @@ fn corporate_settings_build_validated_profile() {
         assert!(
             corporate_from_fields(
                 domain,
-                dns,
-                "",
+                &[dns.to_string()],
                 "10.10.0.10",
                 "10.10.0.0/16",
                 internet,
-                "",
+                &[],
+                "49152",
+                "65535",
                 false,
                 false,
                 protect,
@@ -1862,6 +2208,24 @@ fn corporate_settings_build_validated_profile() {
             "{domain} {dns} {internet} {protect} {guest} {stop}"
         );
     }
+    assert!(
+        corporate_from_fields(
+            "corp.example.com",
+            &[dns_rows[0].clone()],
+            "10.10.0.10",
+            "10.10.0.0/16",
+            "1.1.1.1",
+            &approved_rows,
+            "65000",
+            "49152",
+            false,
+            false,
+            true,
+            true,
+            true,
+        )
+        .is_err()
+    );
 }
 
 #[test]

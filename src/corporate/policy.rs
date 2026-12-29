@@ -237,6 +237,7 @@ mod tests {
             dynamic_rpc_end: 65535,
             default_access: CorporateAccess::InternetOnly,
             default_blocked: false,
+            warp_internet: false,
             corporate_public_dns: false,
             protect_internal_networks: true,
             prevent_guest_corporate_dns: true,

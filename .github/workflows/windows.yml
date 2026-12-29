@@ -27,6 +27,13 @@ jobs:
         run: cargo build --locked
       - name: Run unit and loopback tests
         run: cargo test --locked
+      - name: Test Windows WTS and elevation path resolution
+        if: runner.os == 'Windows'
+        run: |
+          cargo test --locked --bin HotSoul data_directory_resolution_prefers_cli_then_interactive_profile -- --nocapture
+          cargo test --locked --bin HotSoul wts_profile_username_and_path_resolution -- --nocapture
+          cargo test --locked --bin HotSoul interactive_wts_data_directory_is_safe_when_available -- --nocapture
+          cargo test --locked --bin HotSoul elevation_passes_quoted_data_directory_argument -- --nocapture
       - name: Test offline checks on Linux
         if: runner.os == 'Linux'
         run: |

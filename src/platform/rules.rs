@@ -11,11 +11,54 @@ use windows_sys::Win32::{
     Networking::WinSock::{AF_INET, FLOWSPEC},
 };
 
-fn check(code: u32) -> Result<()> {
+pub(crate) fn wfp_error_message(code: u32) -> String {
     match code {
-        0 => Ok(()),
-        5 | 1314 => Err("Reopen HotSoul as administrator.".into()),
-        _ => Err(format!("Windows network rule error {code:#x}").into()),
+        5 | 1314 | 0x8007_0005 => {
+            "Reopen HotSoul as administrator to manage Windows firewall rules.".into()
+        }
+        0x8032_0001 | 0x8032_0002 | 0x8032_0005 | 0x8032_0006 => {
+            "Windows Filtering Platform components are missing. Restart HotSoul or repair Windows networking.".into()
+        }
+        0x8032_0003 | 0x8032_0007 | 0x8032_0008 => {
+            "The Windows Filtering Platform filter session expired. Stop and restart sharing.".into()
+        }
+        0x8032_0004 => {
+            "The Windows Filtering Platform layer is unavailable. Enable the Base Filtering Engine service and restart.".into()
+        }
+        0x8032_0009 => {
+            "A HotSoul firewall filter already exists. Stop sharing before retrying.".into()
+        }
+        0x8032_000A | 0x8032_000B | 0x8032_000E => {
+            "Windows Filtering Platform is busy with another session. Wait a moment and retry.".into()
+        }
+        0x8032_0010 | 0x8032_000F => {
+            "Windows Filtering Platform aborted the session. Restart HotSoul or the Base Filtering Engine service.".into()
+        }
+        0x8032_0012 => {
+            "Windows Filtering Platform timed out. Retry or restart the Base Filtering Engine service.".into()
+        }
+        0x8032_001A | 0x8032_0022 | 0x8032_0023 | 0x8032_0024 | 0x8032_0025 => {
+            format!("Windows Filtering Platform rejected the filter as invalid ({code:#x}). Update Windows or restart HotSoul.")
+        }
+        code if code & 0xffff_0000 == 0x8032_0000 => {
+            format!("Windows Filtering Platform rejected the network rule ({code:#x}). Check Windows firewall policy or restart the Base Filtering Engine service.")
+        }
+        0x8007_0032 | 0x8007_004E => {
+            "A required Windows networking service is not running. Start the Base Filtering Engine service and retry.".into()
+        }
+        _ => format!("Windows network filter error {code:#x}. Restart HotSoul or check the Windows Filtering Platform service."),
+    }
+}
+fn check(code: u32) -> Result<()> {
+    if code == 0 {
+        Ok(())
+    } else {
+        let message = wfp_error_message(code);
+        crate::diagnostics::append_log(
+            "corporate.log",
+            &format!("WFP enforcement failure: {message}"),
+        );
+        Err(message.into())
     }
 }
 fn parse_mac(mac: &str) -> Option<[u8; 6]> {
@@ -571,6 +614,25 @@ impl Rule {
         Ok(())
     }
 }
+#[test]
+fn wfp_errors_are_actionable() {
+    let denied = wfp_error_message(0x8032_0025);
+    assert!(denied.contains("rejected the filter"));
+    assert!(denied.contains("0x80320025"));
+    assert!(wfp_error_message(0x8032_0003).contains("session expired"));
+    assert!(wfp_error_message(0x8032_0004).contains("Base Filtering Engine"));
+    assert!(wfp_error_message(0x8032_000B).contains("busy"));
+    assert!(wfp_error_message(0x8032_0010).contains("aborted"));
+    assert!(wfp_error_message(0x8032_0012).contains("timed out"));
+    assert!(wfp_error_message(0x8032_0099).contains("0x80320099"));
+    assert!(wfp_error_message(0x8032_0099).contains("Base Filtering Engine"));
+    assert!(wfp_error_message(0x8007_0032).contains("service is not running"));
+    assert!(wfp_error_message(1314).contains("administrator"));
+    assert!(wfp_error_message(5).contains("administrator"));
+    assert!(wfp_error_message(0x8007_0005).contains("administrator"));
+    assert!(wfp_error_message(12345).contains("0x3039"));
+}
+
 #[test]
 fn limits() {
     assert_eq!(flow_rate(8).unwrap(), 1_000_000);

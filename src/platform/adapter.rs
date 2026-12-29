@@ -2,8 +2,9 @@ use super::network::Result;
 use std::{collections::HashMap, mem::offset_of, net::Ipv4Addr, ptr::null_mut};
 use windows::core::GUID;
 use windows_sys::Win32::{
-    Foundation::ERROR_INSUFFICIENT_BUFFER, NetworkManagement::IpHelper::*,
-    Networking::WinSock::AF_INET,
+    Foundation::ERROR_INSUFFICIENT_BUFFER,
+    NetworkManagement::IpHelper::*,
+    Networking::WinSock::{AF_INET, SOCKADDR_INET},
 };
 
 #[derive(Clone, Debug, PartialEq)]
@@ -172,13 +173,38 @@ fn joined_domain() -> Option<String> {
     result.filter(|value| !value.trim().is_empty())
 }
 
+fn wts_profile_username(units: &[u16]) -> Option<String> {
+    let length = units
+        .iter()
+        .position(|value| *value == 0)
+        .unwrap_or(units.len());
+    let user = String::from_utf16_lossy(&units[..length]);
+    if user.is_empty() || user == "." || user == ".." || user.contains(['\\', '/', ':']) {
+        return None;
+    }
+    Some(user)
+}
+
+fn profile_hot_soul_directory(drive: &str, user: &str) -> Option<std::path::PathBuf> {
+    if wts_profile_username(&user.encode_utf16().collect::<Vec<_>>())? != user {
+        return None;
+    }
+    let drive = drive.trim().trim_end_matches(['\\', '/']);
+    if drive.is_empty() {
+        return None;
+    }
+    Some(std::path::PathBuf::from(format!(
+        "{drive}\\Users\\{user}\\AppData\\Local\\HotSoul"
+    )))
+}
+
 /// Normal user's HotSoul data directory for the interactive desktop session.
 /// When a standard user launches an elevated helper with different admin
 /// credentials, the elevated token's LOCALAPPDATA points at the admin profile;
 /// this resolves the logged-on console user's directory so both processes use
 /// the same config and rule files.
 pub fn interactive_user_data_directory() -> Option<std::path::PathBuf> {
-    use std::{ffi::c_void, path::PathBuf};
+    use std::ffi::c_void;
     const WTS_CURRENT_SESSION: u32 = u32::MAX;
     const WTS_USERNAME: i32 = 5;
     #[link(name = "wtsapi32")]
@@ -203,7 +229,7 @@ pub fn interactive_user_data_directory() -> Option<std::path::PathBuf> {
             &mut bytes,
         )
     };
-    if ok == 0 || buffer.is_null() || bytes < 2 {
+    if ok == 0 || buffer.is_null() {
         return None;
     }
     let length = (bytes as usize / 2).min(256);
@@ -218,17 +244,11 @@ pub fn interactive_user_data_directory() -> Option<std::path::PathBuf> {
         }
         WTSFreeMemory(buffer.cast());
     }
-    let user = String::from_utf16_lossy(&units);
-    if user.is_empty() || user == "." || user == ".." || user.contains(['\\', '/', ':']) {
-        return None;
-    }
+    let user = wts_profile_username(&units)?;
     let drive = std::env::var_os("SystemDrive")
         .map(|value| value.to_string_lossy().into_owned())
         .unwrap_or_else(|| "C:".to_string());
-    let directory = PathBuf::from(format!(
-        "{}\\Users\\{}\\AppData\\Local\\HotSoul",
-        drive, user
-    ));
+    let directory = profile_hot_soul_directory(&drive, &user)?;
     directory.is_dir().then_some(directory)
 }
 
@@ -458,6 +478,69 @@ pub fn suggest_corporate(source: &Source) -> Option<CorporateSuggestion> {
         suggestion.routes = routes;
     }
     Some(suggestion)
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct RouteCheck {
+    pub selected_route_valid: bool,
+    pub primary_route_match: bool,
+    pub overlapping_paths: bool,
+}
+
+impl RouteCheck {
+    pub fn warning(self) -> bool {
+        !self.selected_route_valid || !self.primary_route_match || self.overlapping_paths
+    }
+}
+
+/// Verify the selected upstream adapter still owns a route to the IPv4
+/// internet and report when another adapter (for example WARP or a VPN split
+/// tunnel) also has a default path. Socket traffic remains pinned by
+/// IP_UNICAST_IF; this check powers diagnostics and startup warnings.
+pub fn verify_uplink_route(index: u32, ip: Ipv4Addr) -> RouteCheck {
+    if index == 0 || ip.is_unspecified() {
+        return RouteCheck::default();
+    }
+    let routes = default_routes();
+    let overlapping_paths = routes.as_ref().is_some_and(|table| table.len() > 1);
+    let mut luid = Default::default();
+    let luid_ok = unsafe { ConvertInterfaceIndexToLuid(index, &mut luid) } == 0;
+    let selected_route_valid = luid_ok
+        && [Ipv4Addr::new(1, 1, 1, 1), Ipv4Addr::new(8, 8, 8, 8)]
+            .into_iter()
+            .all(|probe| unsafe {
+                let mut source = SOCKADDR_INET::default();
+                source.Ipv4.sin_family = AF_INET;
+                source.Ipv4.sin_addr.S_un.S_addr = u32::from_ne_bytes(ip.octets());
+                let mut destination = SOCKADDR_INET::default();
+                destination.Ipv4.sin_family = AF_INET;
+                destination.Ipv4.sin_addr.S_un.S_addr = u32::from_ne_bytes(probe.octets());
+                let mut best = MIB_IPFORWARD_ROW2::default();
+                let mut best_source = SOCKADDR_INET::default();
+                GetBestRoute2(
+                    &luid,
+                    0,
+                    &source,
+                    &destination,
+                    0,
+                    &mut best,
+                    &mut best_source,
+                ) == 0
+                    && best.InterfaceIndex == index
+                    && !best.Loopback
+            });
+    let mut best_index = 0u32;
+    let primary_route_match = unsafe {
+        GetBestInterface(
+            u32::from(Ipv4Addr::new(1, 1, 1, 1)).to_be(),
+            &mut best_index,
+        ) == 0
+    } && best_index == index;
+    RouteCheck {
+        selected_route_valid,
+        primary_route_match,
+        overlapping_paths,
+    }
 }
 
 pub fn routes_for(index: u32) -> Option<Vec<hotsoul_core::corporate::Ipv4Network>> {
@@ -900,6 +983,34 @@ fn suggested_dns_ignores_loopback_and_separates_corporate_resolvers() {
 }
 
 #[test]
+fn route_check_warns_on_invalid_or_overlapping_paths() {
+    assert!(
+        !RouteCheck {
+            selected_route_valid: true,
+            primary_route_match: true,
+            overlapping_paths: false,
+        }
+        .warning()
+    );
+    assert!(
+        RouteCheck {
+            selected_route_valid: false,
+            primary_route_match: true,
+            overlapping_paths: false,
+        }
+        .warning()
+    );
+    assert!(
+        RouteCheck {
+            selected_route_valid: true,
+            primary_route_match: true,
+            overlapping_paths: true,
+        }
+        .warning()
+    );
+}
+
+#[test]
 fn split_default_routes_are_recognized() {
     assert!(is_default_or_split_route(0, Ipv4Addr::UNSPECIFIED));
     assert!(is_default_or_split_route(1, Ipv4Addr::UNSPECIFIED));
@@ -909,6 +1020,58 @@ fn split_default_routes_are_recognized() {
         24,
         Ipv4Addr::new(192, 168, 1, 0)
     ));
+}
+
+#[test]
+fn wts_profile_username_and_path_resolution() {
+    let units: Vec<u16> = "alice\0ignored".encode_utf16().collect();
+    assert_eq!(wts_profile_username(&units).as_deref(), Some("alice"));
+    let no_nul: Vec<u16> = "bob".encode_utf16().collect();
+    assert_eq!(wts_profile_username(&no_nul).as_deref(), Some("bob"));
+    for invalid in [
+        "",
+        ".",
+        "..",
+        "CORP\\alice",
+        "alice/bob",
+        "C:alice",
+        "alice\0suffix",
+    ] {
+        let units: Vec<u16> = invalid.encode_utf16().collect();
+        let expected = if invalid == "alice\0suffix" {
+            Some("alice")
+        } else {
+            None
+        };
+        assert_eq!(
+            wts_profile_username(&units).as_deref(),
+            expected,
+            "{invalid:?}"
+        );
+    }
+    assert_eq!(
+        profile_hot_soul_directory("C:", "alice").unwrap(),
+        std::path::PathBuf::from(r"C:\Users\alice\AppData\Local\HotSoul")
+    );
+    assert_eq!(
+        profile_hot_soul_directory("D:\\", "bob").unwrap(),
+        std::path::PathBuf::from(r"D:\Users\bob\AppData\Local\HotSoul")
+    );
+    assert!(profile_hot_soul_directory("", "alice").is_none());
+    assert!(profile_hot_soul_directory("C:", "..").is_none());
+    assert!(profile_hot_soul_directory("C:", "CORP\\alice").is_none());
+}
+
+#[test]
+fn interactive_wts_data_directory_is_safe_when_available() {
+    if let Some(directory) = interactive_user_data_directory() {
+        assert!(directory.is_absolute());
+        assert_eq!(
+            directory.file_name().and_then(|name| name.to_str()),
+            Some("HotSoul")
+        );
+        assert!(directory.is_dir());
+    }
 }
 
 #[test]

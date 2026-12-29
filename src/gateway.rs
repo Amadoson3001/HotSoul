@@ -181,11 +181,28 @@ fn endpoint() -> tcp::Socket<'static> {
     s.set_timeout(Some(smoltcp::time::Duration::from_secs(300)));
     s
 }
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Uplink {
     pub ip: Ip,
     pub index: u32,
 }
+fn uses_warp(config: &CorporateConfig, dst: Ip, relay_dns: bool, access: CorporateAccess) -> bool {
+    if !config.warp_internet {
+        return false;
+    }
+    if relay_dns {
+        return access == CorporateAccess::InternetOnly;
+    }
+    crate::corporate::config::is_public_unicast(dst)
+        && !config.dns_servers.contains(&dst)
+        && !config.domain_controllers.contains(&dst)
+        && !config.protected_networks.iter().any(|n| n.contains(dst))
+        && !config
+            .approved_resources
+            .iter()
+            .any(|r| r.network.contains(dst))
+}
+
 impl Uplink {
     /// Bind both the source IP and the Windows egress interface before use.
     pub fn bound_socket(&self, kind: Type) -> io::Result<Socket> {
@@ -339,11 +356,13 @@ struct UdpRetry {
     next_at: Instant,
 }
 struct UdpFlow {
+    uplink: Uplink,
     socket: UdpSocket,
     last: Instant,
     retry: Option<UdpRetry>,
 }
 struct Stream {
+    via_warp: bool,
     handle: SocketHandle,
     wan: TcpStream,
     connected: bool,
@@ -597,6 +616,7 @@ pub struct Gateway {
     pub stats: Stats,
     mac: Mac,
     wan: Uplink,
+    warp: Option<Uplink>,
     pool: Pool,
     leases: Leases,
     policies: FxHashMap<Mac, i32>,
@@ -684,6 +704,7 @@ impl Gateway {
             stats: Stats::default(),
             mac,
             wan,
+            warp: None,
             pool,
             leases: Leases::default(),
             policies: FxHashMap::default(),
@@ -848,6 +869,17 @@ impl Gateway {
             self.clear(ip);
         }
     }
+    /// Drop persisted corporate/rate state for an offline MAC. Live devices
+    /// are left untouched so their active policy cannot be changed silently.
+    pub fn remove_saved_access(&mut self, mac: Mac) -> bool {
+        let online = self.clients.values().any(|c| c.mac == mac);
+        self.corporate_access.remove(&mac);
+        if !online {
+            self.policies.remove(&mac);
+            self.limits.remove(&mac);
+        }
+        online
+    }
     pub fn forget_offline_access(&mut self) -> Vec<Mac> {
         let offline: Vec<Mac> = self
             .corporate_access
@@ -964,6 +996,28 @@ impl Gateway {
     }
     pub fn offline(&self) -> bool {
         self.wan.ip.is_unspecified()
+    }
+    /// Drop only tunnel flows when WARP changes. Existing AD sessions stay on the primary adapter.
+    pub fn set_warp(&mut self, next: Option<Uplink>) {
+        if self.warp == next {
+            return;
+        }
+        if let Some(old) = self.warp {
+            self.udp.retain(|_, flow| flow.uplink != old);
+            self.tcp.retain(|_, stream| {
+                if stream.via_warp {
+                    self.set.remove(stream.handle);
+                }
+                !stream.via_warp
+            });
+        }
+        self.warp = next;
+    }
+    pub fn warp_status(&self) -> Option<bool> {
+        self.corporate
+            .as_ref()
+            .filter(|cfg| cfg.warp_internet)
+            .map(|_| self.warp.is_some())
     }
     pub fn set_uplink(&mut self, wan: Uplink) {
         if self.wan.index == wan.index && self.wan.ip == wan.ip {
@@ -1303,6 +1357,19 @@ impl Gateway {
             return;
         }
         c.window_rx += b.len() as u64;
+        // Destination policy has already run. A missing tunnel is never permission to use Ethernet.
+        let via_warp = corporate
+            .as_ref()
+            .is_some_and(|cfg| uses_warp(cfg, dst, relay_dns, access));
+        let uplink = if via_warp {
+            let Some(tunnel) = self.warp else { return };
+            if dst == tunnel.ip {
+                return;
+            }
+            tunnel
+        } else {
+            self.wan
+        };
         if let Some(u) = udp {
             let Some(k) = flow_key else { return };
             let resolvers = dns_resolvers.unwrap_or_else(|| vec![dst]);
@@ -1330,7 +1397,7 @@ impl Gateway {
                     } else {
                         Addr::new(*resolver, u.dst_port())
                     };
-                    let Ok(s) = self.wan.socket(Type::DGRAM) else {
+                    let Ok(s) = uplink.socket(Type::DGRAM) else {
                         continue;
                     };
                     if s.connect(&target.into()).is_err() {
@@ -1346,6 +1413,7 @@ impl Gateway {
                             next_at: now + Duration::from_millis(700),
                         });
                         created = Some(UdpFlow {
+                            uplink,
                             socket: sock,
                             last: now,
                             retry,
@@ -1382,7 +1450,7 @@ impl Gateway {
                     } else {
                         Addr::new(resolver, t.dst_port())
                     };
-                    let Ok(s) = self.wan.socket(Type::STREAM) else {
+                    let Ok(s) = uplink.socket(Type::STREAM) else {
                         continue;
                     };
                     match s.connect(&target.into()) {
@@ -1407,6 +1475,7 @@ impl Gateway {
                 self.tcp.insert(
                     flow_key,
                     Stream {
+                        via_warp,
                         handle: self.set.add(local),
                         wan: s.into(),
                         started: now,
@@ -1603,7 +1672,6 @@ impl Gateway {
         }
         if !self.udp.is_empty() {
             let mut buf = [0; 1473];
-            let wan = self.wan;
             self.udp.retain(|k, flow| {
                 if let Some(retry) = flow.retry.as_mut()
                     && now >= retry.next_at
@@ -1612,7 +1680,7 @@ impl Gateway {
                         let target = retry.resolvers[retry.next];
                         retry.next += 1;
                         retry.next_at = now + Duration::from_millis(700);
-                        if let Ok(s) = wan.socket(Type::DGRAM)
+                        if let Ok(s) = flow.uplink.socket(Type::DGRAM)
                             && s.connect(&Addr::new(target, 53).into()).is_ok()
                         {
                             let sock: UdpSocket = s.into();
@@ -2162,6 +2230,53 @@ mod tests {
             ..Default::default()
         }
     }
+    #[test]
+    fn split_tunnel_keeps_ad_and_corporate_dns_on_the_primary() {
+        use CorporateAccess::{Corporate, InternetOnly};
+        let mut cfg = corporate_config();
+        let web = Ip::new(8, 8, 4, 4);
+        assert!(!uses_warp(&cfg, web, false, Corporate));
+        cfg.warp_internet = true;
+        cfg.domain_controllers.push(Ip::new(203, 0, 113, 10));
+        cfg.dns_servers.push(Ip::new(203, 0, 113, 11));
+        cfg.approved_resources
+            .push("203.0.113.12/32".parse().unwrap());
+        cfg.protected_networks
+            .push("203.0.113.16/28".parse().unwrap());
+        for last in [10, 11, 12, 18] {
+            assert!(!uses_warp(
+                &cfg,
+                Ip::new(203, 0, 113, last),
+                false,
+                Corporate
+            ));
+        }
+        assert!(!uses_warp(
+            &cfg,
+            cfg.domain_controllers[0],
+            false,
+            Corporate
+        ));
+        assert!(!uses_warp(&cfg, GW, true, Corporate));
+        assert!(uses_warp(&cfg, GW, true, InternetOnly));
+        for access in [InternetOnly, Corporate] {
+            assert!(uses_warp(&cfg, web, false, access));
+        }
+        let mut g = router();
+        g.configure_corporate(cfg).unwrap();
+        assert_eq!(g.warp_status(), Some(false));
+        g.set_warp(Some(Uplink {
+            ip: Ip::LOCALHOST,
+            index: 0,
+        }));
+        assert_eq!(g.warp_status(), Some(true));
+        g.set_warp(None);
+        assert_eq!(g.warp_status(), Some(false));
+        let frame = udp_frame(IP, 44000, web, 443, b"");
+        g.input(&frame);
+        assert!(g.udp.is_empty());
+    }
+
     fn dns_query(name: &str) -> Vec<u8> {
         let mut q = vec![0x12, 0x34, 0x01, 0x00, 0, 1, 0, 0, 0, 0, 0, 0];
         for label in name.split('.') {
@@ -2294,6 +2409,174 @@ mod tests {
         );
     }
 
+    fn tcp_dns_frame(query: &[u8]) -> Vec<u8> {
+        let mut frame = Vec::with_capacity(query.len() + 2);
+        frame.extend_from_slice(&(query.len() as u16).to_be_bytes());
+        frame.extend_from_slice(query);
+        frame
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn tcp_dns_guard_exchange(
+        g: &mut Gateway,
+        server: &std::net::TcpListener,
+        request: &[u8],
+        expect_forward: bool,
+        split_at: Option<usize>,
+    ) -> (Vec<u8>, Vec<u8>) {
+        let (mut iface, mut link) = stack(IP, GW);
+        let mut set = SocketSet::new(vec![]);
+        let mut client = endpoint();
+        client.connect(iface.context(), (GW, 53), 23456).unwrap();
+        let handle = set.add(client);
+        let errors_before = g.stats.tcp_errors;
+        let mut sent_stage = 0u8;
+        let mut server_peer: Option<std::net::TcpStream> = None;
+        let mut server_rx = Vec::new();
+        let mut client_rx = Vec::new();
+        let mut response_sent = false;
+        for i in 0..3000 {
+            let time = Tick::from_millis(i * 2);
+            iface.poll(time, &mut link, &mut set);
+            for mut packet in link.output.drain(..) {
+                fill_ethernet(&mut packet, AP, PHONE, 0x0800);
+                g.input(&packet);
+            }
+            for packet in g.tick() {
+                link.input.clear();
+                link.input.extend_from_slice(&packet[ETH_HDR..]);
+                link.has_input = true;
+                iface.poll(time, &mut link, &mut set);
+            }
+            if server_peer.is_none()
+                && let Ok((stream, _)) = server.accept()
+            {
+                stream.set_nonblocking(true).unwrap();
+                server_peer = Some(stream);
+            }
+            {
+                let sock = set.get_mut::<tcp::Socket>(handle);
+                if sock.can_send() {
+                    match (sent_stage, split_at) {
+                        (0, Some(at)) if at > 0 && at < request.len() => {
+                            let sent = sock.send_slice(&request[..at]).unwrap();
+                            assert_eq!(sent, at);
+                            sent_stage = 1;
+                        }
+                        (0, _) => {
+                            let sent = sock.send_slice(request).unwrap();
+                            assert_eq!(sent, request.len());
+                            sent_stage = 2;
+                        }
+                        (1, Some(at)) => {
+                            let sent = sock.send_slice(&request[at..]).unwrap();
+                            assert_eq!(sent, request.len() - at);
+                            sent_stage = 2;
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            if let Some(peer) = server_peer.as_mut() {
+                if expect_forward {
+                    let mut buf = [0u8; 512];
+                    loop {
+                        match peer.read(&mut buf) {
+                            Ok(0) => break,
+                            Ok(n) => server_rx.extend_from_slice(&buf[..n]),
+                            Err(error) if error.kind() == io::ErrorKind::WouldBlock => break,
+                            Err(_) => break,
+                        }
+                    }
+                    if !response_sent && server_rx.len() >= request.len() {
+                        peer.write_all(request).unwrap();
+                        response_sent = true;
+                    }
+                } else {
+                    let mut buf = [0u8; 32];
+                    if let Ok(n) = peer.read(&mut buf)
+                        && n > 0
+                    {
+                        server_rx.extend_from_slice(&buf[..n]);
+                    }
+                }
+            }
+            {
+                let sock = set.get_mut::<tcp::Socket>(handle);
+                while sock.can_recv() {
+                    let chunk = sock.recv(|buf| (buf.len(), buf.to_vec())).unwrap();
+                    if chunk.is_empty() {
+                        break;
+                    }
+                    client_rx.extend_from_slice(&chunk);
+                }
+            }
+            if expect_forward && response_sent && client_rx.len() >= request.len() {
+                return (server_rx, client_rx);
+            }
+            if !expect_forward && g.stats.tcp_errors > errors_before {
+                return (server_rx, client_rx);
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        panic!(
+            "TCP DNS guard exchange timed out: sent_stage={sent_stage} server_rx={} client_rx={} tcp_errors={} tcp_flows={}",
+            server_rx.len(),
+            client_rx.len(),
+            g.stats.tcp_errors,
+            g.tcp.len()
+        );
+    }
+
+    #[test]
+    fn corporate_tcp_dns_stream_guard_end_to_end() {
+        let Ok(listener) = std::net::TcpListener::bind((Ip::LOCALHOST, 53)) else {
+            eprintln!("skipping TCP DNS stream guard test: loopback TCP 53 unavailable");
+            return;
+        };
+        listener.set_nonblocking(true).unwrap();
+        let config = || {
+            let mut config = corporate_config();
+            config.dns_servers = vec![Ip::LOCALHOST];
+            config.domain_controllers = vec![Ip::LOCALHOST];
+            config.internet_dns = vec![Ip::LOCALHOST];
+            config
+        };
+        let public = tcp_dns_frame(&dns_query("www.example.org"));
+        let protected = tcp_dns_frame(&dns_query("dc01.corp.example.com"));
+
+        // Guest public query: allowed and framed across two TCP segments.
+        let mut g = router();
+        g.configure_corporate_unchecked(config());
+        let (server_rx, client_rx) =
+            tcp_dns_guard_exchange(&mut g, &listener, &public, true, Some(2));
+        assert_eq!(server_rx, public);
+        assert_eq!(client_rx, public);
+        assert_eq!(g.stats.tcp_errors, 0);
+
+        // Guest protected corporate query: the stream guard must drop it
+        // before any bytes reach the upstream resolver.
+        let mut g = router();
+        g.configure_corporate_unchecked(config());
+        let (server_rx, client_rx) =
+            tcp_dns_guard_exchange(&mut g, &listener, &protected, false, None);
+        assert!(server_rx.is_empty());
+        assert!(client_rx.is_empty());
+        assert_eq!(g.stats.tcp_errors, 1);
+        assert!(g.tcp.is_empty());
+
+        // Corporate device may send the same protected query and receives the
+        // upstream response through the guard.
+        let mut g = router();
+        g.configure_corporate_unchecked(config());
+        assert!(g.set_access(PHONE, IP, CorporateAccess::Corporate));
+        let (server_rx, client_rx) =
+            tcp_dns_guard_exchange(&mut g, &listener, &protected, true, None);
+        assert_eq!(server_rx, protected);
+        assert_eq!(client_rx, protected);
+        assert_eq!(g.stats.tcp_errors, 0);
+    }
+
     #[test]
     fn unlimited_approval_survives_reconnect_with_either_blocking_default() {
         for (approval, default_blocked) in [(false, true), (true, false), (true, true)] {
@@ -2411,12 +2694,25 @@ mod tests {
             index: std::env::var("HOTSOUL_IF").unwrap().parse().unwrap(),
         };
         let remote = Ip::new(1, 1, 1, 1);
+        let dns_target = if let Ok(index) = std::env::var("HOTSOUL_WARP_IF") {
+            let mut cfg = CorporateConfig::load().unwrap();
+            cfg.warp_internet = true;
+            g.configure_corporate(cfg).unwrap();
+            g.set_warp(Some(Uplink {
+                index: index.parse().unwrap(),
+                ip: std::env::var("HOTSOUL_WARP_IP").unwrap().parse().unwrap(),
+            }));
+            assert!(g.set_access(PHONE, IP, CorporateAccess::Corporate));
+            GW
+        } else {
+            remote
+        };
         let q=b"\x14\x21\x01\x00\x00\x01\x00\x00\x00\x00\x00\x00\x07example\x03com\x00\x00\x01\x00\x01";
         g.input(&ethernet(
             AP,
             PHONE,
             0x800,
-            &datagram(Addr::new(IP, 54321), Addr::new(remote, 53), q),
+            &datagram(Addr::new(IP, 54321), Addr::new(dns_target, 53), q),
         ));
         let start = Instant::now();
         loop {

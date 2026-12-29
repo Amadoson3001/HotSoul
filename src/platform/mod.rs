@@ -4,7 +4,7 @@ pub(crate) mod corporate_diag;
 mod dhcp;
 mod direct;
 pub(crate) mod network;
-mod policies;
+pub(crate) mod policies;
 mod port;
 mod radio;
 mod rules;

@@ -866,7 +866,14 @@ impl Direct {
                 // Keep SharedAccess running so WlanSvc still receives lease reports,
                 // while muting its outbound UDP 67->68 packets strictly on this adapter
                 // so clients only receive HotSoul's custom DHCP settings.
-                self.dhcp_mute = Some(super::rules::DhcpMute::install(self.index)?);
+                self.dhcp_mute =
+                    Some(super::rules::DhcpMute::install(self.index).map_err(|e| {
+                        crate::diagnostics::append_log(
+                            "corporate.log",
+                            &format!("WFP DHCP mute install failed: {e}"),
+                        );
+                        e
+                    })?);
                 self.sessions = Some(ClientSessions::listen(true)?);
                 true
             } else {

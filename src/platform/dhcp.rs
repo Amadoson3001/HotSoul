@@ -244,6 +244,7 @@ pub struct Server {
     neighbor_tx: Option<std::sync::mpsc::Sender<std::net::Ipv4Addr>>,
     neighbor_worker: Option<thread::JoinHandle<()>>,
     corporate_domain: Option<String>,
+    route_warning: Arc<AtomicBool>,
     _corporate_guard: Option<super::rules::CorporateGuard>,
 }
 impl Drop for Server {
@@ -443,6 +444,24 @@ impl Server {
             index: src.index,
         };
         let target_guid = src.id;
+        // WARP can use specific routes without owning the Windows default route.
+        // Bind its identity once, then track address changes only for that GUID.
+        let warp = if corporate.as_ref().is_some_and(|cfg| cfg.warp_internet) {
+            let mut tunnels = adapter::sources().into_iter().filter(|s| {
+                s.kind == adapter::SourceKind::Warp && s.id != target_guid && s.index != index
+            });
+            let tunnel = tunnels.next().ok_or(
+                "Connect Cloudflare WARP or turn off WARP internet in Corporate NAT settings.",
+            )?;
+            if tunnels.next().is_some() {
+                return Err(
+                    "Multiple WARP adapters are active. Select a single WARP connection.".into(),
+                );
+            }
+            Some(tunnel)
+        } else {
+            None
+        };
         let vpn_only = std::env::args().any(|a| a == "--vpn-only");
         if !eligible_uplink(
             &src,
@@ -451,6 +470,12 @@ impl Server {
             (!auto_uplink).then_some(target_guid),
             vpn_only,
         ) {
+            if corporate.is_some() {
+                crate::diagnostics::append_log(
+                    "corporate.log",
+                    "startup blocked: selected upstream adapter or route unavailable",
+                );
+            }
             return Err("Selected adapter or VPN route unavailable.".into());
         }
         let initial_name = src.name;
@@ -487,15 +512,23 @@ impl Server {
                     "Corporate NAT requires an explicitly selected upstream adapter.".into(),
                 );
             }
-            config
-                .validate_for_gateway(gateway)
-                .map_err(|e| -> Box<dyn std::error::Error> { e.into() })?;
+            if let Err(error) = config.validate_for_gateway(gateway) {
+                crate::diagnostics::append_log(
+                    "corporate.log",
+                    &format!("startup rejected configuration for gateway: {error}"),
+                );
+                return Err(error.into());
+            }
             let conflicting = |listeners: Vec<Ipv4Addr>| {
                 listeners
                     .iter()
                     .any(|address| address.is_unspecified() || *address == gateway)
             };
             if conflicting(adapter::listeners(53)?) || conflicting(adapter::tcp_listeners(53)?) {
+                crate::diagnostics::append_log(
+                    "corporate.log",
+                    "startup blocked: conflicting DNS listener on hotspot gateway UDP/TCP 53",
+                );
                 return Err(
                     "Another DNS listener is active on the hotspot gateway (UDP/TCP 53).".into(),
                 );
@@ -532,11 +565,21 @@ impl Server {
                 router
                     .configure_corporate(config.clone())
                     .map_err(|e| -> Box<dyn std::error::Error> { e.into() })?;
+                router.set_warp(warp.as_ref().map(|s| Uplink {
+                    ip: s.ipv4,
+                    index: s.index,
+                }));
                 // Missing or corrupted corporate rules never grant access.
-                if let Ok(rules) = super::policies::CorporateRules::load(&config.domain) {
-                    for (mac, access) in rules.entries {
-                        router.restore_access(mac, access);
+                match super::policies::CorporateRules::load(&config.domain) {
+                    Ok(rules) => {
+                        for (mac, access) in rules.entries {
+                            router.restore_access(mac, access);
+                        }
                     }
+                    Err(_) => crate::diagnostics::append_log(
+                        "corporate.log",
+                        "saved corporate rules rejected (corrupted or invalid); using internet-only defaults",
+                    ),
                 }
             }
             if windows_dhcp {
@@ -553,10 +596,30 @@ impl Server {
             }
         }
         let corporate_guard = match &corporate {
-            Some(_) => Some(super::rules::CorporateGuard::install(index)?),
+            Some(_) => match super::rules::CorporateGuard::install(index) {
+                Ok(guard) => Some(guard),
+                Err(error) => {
+                    crate::diagnostics::append_log(
+                        "corporate.log",
+                        &format!("startup failed to install WFP corporate guard: {error}"),
+                    );
+                    return Err(error);
+                }
+            },
             None => None,
         };
         let corporate_domain = corporate.as_ref().map(|config| config.domain.clone());
+        let is_corporate = corporate.is_some();
+        let route_warning = Arc::new(AtomicBool::new(
+            adapter::verify_uplink_route(src.index, src.ipv4).warning(),
+        ));
+        if route_warning.load(Ordering::Acquire) {
+            crate::diagnostics::append_log(
+                "corporate.log",
+                "startup route warning: multiple or unverified upstream routing paths",
+            );
+        }
+        let worker_route_warning = route_warning.clone();
         let run = Arc::new(AtomicBool::new(true));
         let stop_event = StopEvent::new().map(Arc::new);
         let worker_stop = stop_event.clone();
@@ -622,6 +685,8 @@ impl Server {
                 let mut packets = Vec::with_capacity(32);
                 let mut recovered = None;
                 let mut current_wan = wan;
+                let mut logged_adapter_loss = false;
+                let mut logged_route_warning = worker_route_warning.load(Ordering::Acquire);
                 while active.load(Ordering::Acquire) {
                     let now = Instant::now();
                     if windows_dhcp && now >= next_neighbors {
@@ -679,6 +744,61 @@ impl Server {
                             current_wan = next;
                             router_state.lock().unwrap().set_uplink(next);
                         }
+                        if let Some(pinned) = &warp {
+                            let tunnel = adapter::sources()
+                                .into_iter()
+                                .find(|s| {
+                                    s.id == pinned.id
+                                        && s.kind == adapter::SourceKind::Warp
+                                        && s.index != index
+                                        && s.index != next.index
+                                })
+                                .map(|s| Uplink {
+                                    ip: s.ipv4,
+                                    index: s.index,
+                                });
+                            router_state.lock().unwrap().set_warp(tunnel);
+                        }
+                        let online = !next.ip.is_unspecified() && next.index != 0;
+                        if !online && !logged_adapter_loss {
+                            logged_adapter_loss = true;
+                            crate::diagnostics::append_log(
+                                if is_corporate {
+                                    "corporate.log"
+                                } else {
+                                    "router.log"
+                                },
+                                "upstream adapter lost; waiting for the selected adapter route",
+                            );
+                        } else if online && logged_adapter_loss {
+                            logged_adapter_loss = false;
+                            crate::diagnostics::append_log(
+                                if is_corporate {
+                                    "corporate.log"
+                                } else {
+                                    "router.log"
+                                },
+                                "upstream adapter restored",
+                            );
+                        }
+                        let route_warn =
+                            online && adapter::verify_uplink_route(next.index, next.ip).warning();
+                        if route_warn != logged_route_warning {
+                            logged_route_warning = route_warn;
+                            crate::diagnostics::append_log(
+                                if is_corporate {
+                                    "corporate.log"
+                                } else {
+                                    "router.log"
+                                },
+                                if route_warn {
+                                    "upstream route warning: overlapping or unverified routing paths detected"
+                                } else {
+                                    "upstream route warning cleared"
+                                },
+                            );
+                        }
+                        worker_route_warning.store(route_warn, Ordering::Release);
                         if !windows_dhcp && !ips.contains(&(index, gateway, 24)) {
                             // Drop the old owner before attaching a replacement at the same address.
                             drop(recovered.take());
@@ -776,6 +896,7 @@ impl Server {
             g,
             run,
             corporate_domain,
+            route_warning,
             _corporate_guard: corporate_guard,
         };
         server.status.recv_timeout(Duration::from_secs(5))??;
@@ -860,8 +981,26 @@ impl Server {
     pub fn corporate_enforced(&self) -> bool {
         self.corporate_domain.is_some() && self._corporate_guard.is_some()
     }
+    pub fn warp_status(&self) -> Option<bool> {
+        self.g.lock().unwrap().warp_status()
+    }
     pub fn corporate_counts(&self) -> (usize, usize, usize) {
         self.g.lock().unwrap().corporate_counts()
+    }
+    pub fn route_warning(&self) -> bool {
+        self.route_warning.load(Ordering::Acquire)
+    }
+    /// Remove saved policy for one offline MAC. Rejects online devices so the
+    /// active lease is never altered behind the administrator's back.
+    pub fn forget_device(&self, mac: &str) -> Result<()> {
+        let id = super::policies::mac(mac).ok_or("Invalid MAC.")?;
+        let mut g = self.g.lock().unwrap();
+        if g.clients().any(|(m, _, _)| m == id) {
+            return Err("Device is online. Change its access instead.".into());
+        }
+        super::policies::forget_saved_mac(id)?;
+        g.remove_saved_access(id);
+        Ok(())
     }
     pub fn set_device_access(&self, mac: String, ip: String, access: i32) -> Result<()> {
         let id = super::policies::mac(&mac).ok_or("Invalid MAC.")?;

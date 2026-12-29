@@ -1,7 +1,7 @@
 //! Only store hardware identities. Never reuse a saved IPv4 address.
 use super::{direct::format_mac, network::Result};
 use hotsoul_core::{
-    corporate::{CorporateAccess, config::normalize_domain},
+    corporate::{CorporateAccess, CorporateConfig, config::normalize_domain},
     gateway::{Limits, Mac},
 };
 use std::collections::{BTreeMap, HashSet};
@@ -92,6 +92,18 @@ impl Rules {
         crate::config::save_local(&Self::path(router), &self.encode())?;
         Ok(())
     }
+    pub fn remove_saved(router: bool, id: Mac) -> Result<bool> {
+        let path = Self::path(router);
+        if !path.exists() {
+            return Ok(false);
+        }
+        let mut rules = Self::load(router)?;
+        if rules.entries.remove(&id).is_none() {
+            return Ok(false);
+        }
+        rules.save(router)?;
+        Ok(true)
+    }
 }
 /// Per-MAC corporate access overrides scoped to one corporate profile
 /// (`corporate.rules`). A missing, corrupted or mismatched file never grants
@@ -179,6 +191,38 @@ impl CorporateRules {
         }
         offline
     }
+    pub fn remove_saved(domain: &str, id: Mac) -> Result<bool> {
+        let path = Self::path();
+        if !path.exists() {
+            return Ok(false);
+        }
+        let mut rules = Self::load(domain)?;
+        if rules.entries.remove(&id).is_none() {
+            return Ok(false);
+        }
+        rules.save()?;
+        Ok(true)
+    }
+}
+
+/// Remove every saved rule for one offline MAC across both router and ICS
+/// rule files plus any corporate permissions scoped to the loaded profile.
+pub fn forget_saved_mac(id: Mac) -> Result<usize> {
+    let mut removed = 0usize;
+    // Validate/update corporate rules first so a corrupt rules file cannot
+    // leave a partially removed device entry.
+    if let Ok(config) = CorporateConfig::load()
+        && CorporateRules::remove_saved(&config.domain, id)?
+    {
+        removed += 1;
+    }
+    if Rules::remove_saved(true, id)? {
+        removed += 1;
+    }
+    if Rules::remove_saved(false, id)? {
+        removed += 1;
+    }
+    Ok(removed)
 }
 
 #[test]

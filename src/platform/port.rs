@@ -1,7 +1,7 @@
 //! Non-promiscuous Ethernet I/O on the application's own Wi-Fi Direct adapter.
 use super::network::Result;
 use libloading::os::windows::Library;
-use std::ffi::{CString, c_char, c_void};
+use std::ffi::{CStr, CString, c_char, c_void};
 use std::sync::OnceLock;
 use std::time::Duration;
 use windows::core::GUID;
@@ -120,6 +120,30 @@ struct WpcapApi {
 unsafe impl Send for WpcapApi {}
 unsafe impl Sync for WpcapApi {}
 
+fn pcap_error(buffer: &[c_char]) -> String {
+    let detail = unsafe { CStr::from_ptr(buffer.as_ptr()) }
+        .to_string_lossy()
+        .trim()
+        .to_string();
+    let lower = detail.to_ascii_lowercase();
+    if lower.contains("access is denied") || lower.contains("permission") {
+        "Npcap cannot open the Wi-Fi Direct adapter. Run HotSoul as administrator and allow Npcap access.".into()
+    } else if lower.contains("no such device") || lower.contains("not found") {
+        "Npcap cannot find the Wi-Fi Direct adapter. Restart sharing; if it persists, reinstall Npcap with WinPcap API-compatible Mode.".into()
+    } else if lower.contains("driver")
+        || lower.contains("not running")
+        || lower.contains("failed to open")
+    {
+        "The Npcap driver is unavailable. Reinstall Npcap with WinPcap API-compatible Mode and restart HotSoul.".into()
+    } else if detail.is_empty() {
+        "Npcap could not open the Wi-Fi Direct adapter. Restart sharing or reinstall Npcap with WinPcap API-compatible Mode.".into()
+    } else {
+        format!(
+            "Npcap could not open the Wi-Fi Direct adapter: {detail}. Restart sharing or reinstall Npcap with WinPcap API-compatible Mode."
+        )
+    }
+}
+
 fn wpcap() -> std::result::Result<&'static WpcapApi, &'static str> {
     static API: OnceLock<WpcapApi> = OnceLock::new();
     if let Some(api) = API.get() {
@@ -129,28 +153,28 @@ fn wpcap() -> std::result::Result<&'static WpcapApi, &'static str> {
     let api = unsafe {
         // Search only the installed Npcap directory and System32.
         let lib = Library::load_with_flags(
-            path().ok_or("Windows system folder unavailable.")?,
+            path().ok_or("Cannot locate the Windows system folder for Npcap.")?,
             0x100 | 0x800,
         )
-        .map_err(|_| "Npcap unavailable in System32.")?;
+        .map_err(|_| "Npcap is not installed or failed to load. Install Npcap with WinPcap API-compatible Mode and restart HotSoul.")?;
         let open_live = *lib
             .get::<PcapOpenLive>(b"pcap_open_live\0")
-            .map_err(|_| "Npcap missing pcap_open_live.")?;
+            .map_err(|_| "Npcap installation is incomplete (pcap_open_live missing). Reinstall Npcap with WinPcap API-compatible Mode.")?;
         let nonblock = *lib
             .get::<PcapSetNonblock>(b"pcap_setnonblock\0")
-            .map_err(|_| "Npcap missing pcap_setnonblock.")?;
+            .map_err(|_| "Npcap installation is incomplete (pcap_setnonblock missing). Reinstall Npcap with WinPcap API-compatible Mode.")?;
         let datalink = *lib
             .get::<PcapDatalink>(b"pcap_datalink\0")
-            .map_err(|_| "Npcap missing pcap_datalink.")?;
+            .map_err(|_| "Npcap installation is incomplete (pcap_datalink missing). Reinstall Npcap with WinPcap API-compatible Mode.")?;
         let next = *lib
             .get::<PcapNextEx>(b"pcap_next_ex\0")
-            .map_err(|_| "Npcap missing pcap_next_ex.")?;
+            .map_err(|_| "Npcap installation is incomplete (pcap_next_ex missing). Reinstall Npcap with WinPcap API-compatible Mode.")?;
         let send = *lib
             .get::<PcapSendPacket>(b"pcap_sendpacket\0")
-            .map_err(|_| "Npcap missing pcap_sendpacket.")?;
+            .map_err(|_| "Npcap installation is incomplete (pcap_sendpacket missing). Reinstall Npcap with WinPcap API-compatible Mode.")?;
         let close = *lib
             .get::<PcapClose>(b"pcap_close\0")
-            .map_err(|_| "Npcap missing pcap_close.")?;
+            .map_err(|_| "Npcap installation is incomplete (pcap_close missing). Reinstall Npcap with WinPcap API-compatible Mode.")?;
         let create = lib.get::<PcapCreate>(b"pcap_create\0").ok().map(|s| *s);
         let set_snaplen = lib
             .get::<PcapSetInt>(b"pcap_set_snaplen\0")
@@ -382,7 +406,7 @@ impl Port {
                     opened = (api.open_live)(name.as_ptr(), 2048, 0, 1, err.as_mut_ptr());
                 }
                 if opened.is_null() {
-                    return Err("Npcap cannot open Wi-Fi Direct.".into());
+                    return Err(pcap_error(&err).into());
                 }
                 if let Some(setbuff) = api.setbuff {
                     setbuff(opened, 2 * 1024 * 1024);
@@ -400,8 +424,11 @@ impl Port {
             h,
         };
         unsafe {
-            if (api.datalink)(h) != 1 || (api.nonblock)(h, 1, err.as_mut_ptr()) != 0 {
-                return Err("Wi-Fi Direct packet I/O unsupported.".into());
+            if (api.datalink)(h) != 1 {
+                return Err("Npcap reports unsupported Wi-Fi Direct packet framing. Reinstall Npcap with WinPcap API-compatible Mode.".into());
+            }
+            if (api.nonblock)(h, 1, err.as_mut_ptr()) != 0 {
+                return Err(pcap_error(&err).into());
             }
             if let (Some(event), Some(minimum)) = (api.getevent, api.setmintocopy)
                 && minimum(h, 1) == 0
@@ -429,7 +456,7 @@ impl Port {
                         (*header).captured as usize,
                     )))
                 }
-                _ => Err("Wi-Fi Direct read failed.".into()),
+                _ => Err("Npcap read failed on Wi-Fi Direct. Restart sharing; if it persists, reinstall Npcap.".into()),
             }
         }
     }
@@ -470,10 +497,28 @@ impl Port {
     fn write(&mut self, b: &[u8]) -> Result<()> {
         let len = i32::try_from(b.len()).map_err(|_| "Wi-Fi Direct frame too large.")?;
         if unsafe { (self.api.send)(self.h, b.as_ptr(), len) } != 0 {
-            return Err("Wi-Fi Direct send failed.".into());
+            return Err("Npcap send failed on Wi-Fi Direct. Restart sharing; if it persists, reinstall Npcap.".into());
         }
         Ok(())
     }
+}
+
+#[test]
+fn npcap_errors_map_to_actionable_messages() {
+    let buffer = |text: &str| {
+        let mut buf = [0 as c_char; 256];
+        for (index, byte) in text.bytes().enumerate().take(255) {
+            buf[index] = byte as c_char;
+        }
+        buf
+    };
+    assert!(pcap_error(&buffer("Access is denied")).contains("administrator"));
+    assert!(pcap_error(&buffer("No such device exists")).contains("Wi-Fi Direct adapter"));
+    assert!(pcap_error(&buffer("The driver failed to open")).contains("Reinstall Npcap"));
+    assert!(pcap_error(&buffer("")).contains("Restart sharing"));
+    let generic = pcap_error(&buffer("some low-level error"));
+    assert!(generic.contains("some low-level error"));
+    assert!(generic.contains("WinPcap API-compatible Mode"));
 }
 
 #[test]

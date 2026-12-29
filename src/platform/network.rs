@@ -79,6 +79,19 @@ fn mobile_only_accepts_supported_band_choices() {
     assert!(mobile_band(3).is_err());
 }
 #[test]
+fn elevation_passes_quoted_data_directory_argument() {
+    let path = std::path::Path::new(r"C:\Users\Test User\AppData\Local\HotSoul");
+    assert_eq!(
+        elevation_data_directory_arg(path),
+        r#" --data-dir="C:\Users\Test User\AppData\Local\HotSoul""#
+    );
+    // The launcher/parser pair preserves spaces and strips the wrapping quotes.
+    let arg = elevation_data_directory_arg(path);
+    let raw = arg.trim().strip_prefix("--data-dir=").unwrap();
+    assert_eq!(raw.trim_matches('"'), path.to_string_lossy());
+}
+
+#[test]
 fn health_labels_distinguish_degraded_and_vpn_loss() {
     assert_eq!(health_label(3, false), "Connected");
     assert_eq!(health_label(3, true), "Connected");
@@ -115,6 +128,7 @@ pub enum Command {
     Policy(String, String, i32, Option<hotsoul_core::gateway::Limits>),
     Access(String, String, i32),
     ForgetOffline,
+    ForgetDevice(String),
     TestCorporate(String),
 }
 #[derive(Clone, PartialEq, Debug)]
@@ -127,6 +141,93 @@ pub struct Device {
     pub speed: String,
     pub usage: String,
     pub limits: hotsoul_core::gateway::Limits,
+}
+#[derive(Clone, PartialEq, Debug)]
+pub struct OfflineRule {
+    pub mac: String,
+    pub label: String,
+}
+
+fn collect_offline_rules(online: &[Device]) -> Vec<OfflineRule> {
+    use hotsoul_core::corporate::CorporateAccess;
+    use std::collections::{BTreeMap, HashSet};
+    let online_ids: HashSet<_> = online
+        .iter()
+        .filter_map(|d| super::policies::mac(&d.mac))
+        .collect();
+    let mut rates: BTreeMap<_, _> = BTreeMap::new();
+    for router in [false, true] {
+        if let Ok(rules) = super::policies::Rules::load(router) {
+            for (id, entry) in rules.entries {
+                rates.insert(id, entry);
+            }
+        }
+    }
+    let corp = hotsoul_core::corporate::CorporateConfig::load()
+        .ok()
+        .and_then(|config| super::policies::CorporateRules::load(&config.domain).ok())
+        .map(|rules| rules.entries)
+        .unwrap_or_default();
+    let mut ids: BTreeMap<_, ()> = rates.keys().map(|id| (*id, ())).collect();
+    for id in corp.keys() {
+        ids.insert(*id, ());
+    }
+    let mut out = Vec::new();
+    for id in ids.into_keys() {
+        if online_ids.contains(&id) {
+            continue;
+        }
+        let rate_entry = rates.get(&id).copied();
+        let access = corp.get(&id).copied();
+        let has_limits = rate_entry.is_some_and(|(rate, limits)| {
+            rate != 0
+                || limits.up > 0
+                || limits.down > 0
+                || limits.quota_mb > 0
+                || limits.from_utc != limits.until_utc
+        });
+        if !has_limits && access.is_none() {
+            continue;
+        }
+        let mut parts = Vec::new();
+        if let Some((rate, limits)) = rate_entry {
+            if rate < 0 {
+                parts.push("Blocked".to_string());
+            } else {
+                if rate > 0 {
+                    parts.push(format!("{rate} Mbps cap"));
+                } else if limits.up > 0 || limits.down > 0 {
+                    parts.push("Custom limits".to_string());
+                }
+                if limits.quota_mb > 0 {
+                    parts.push(format!("{} MB quota", limits.quota_mb));
+                }
+                if limits.from_utc != limits.until_utc {
+                    parts.push("Schedule".to_string());
+                }
+            }
+        }
+        match access {
+            Some(CorporateAccess::Corporate) => parts.push("Corporate".to_string()),
+            Some(CorporateAccess::InternetOnly) if parts.is_empty() => {
+                parts.push("Internet only".to_string());
+            }
+            _ => {}
+        }
+        if parts.is_empty() {
+            parts.push("Saved rule".to_string());
+        }
+        out.push(OfflineRule {
+            mac: super::direct::format_mac(id),
+            label: parts.join(" \u{00b7} "),
+        });
+    }
+    out
+}
+
+fn corporate_rules_rejected() -> bool {
+    hotsoul_core::corporate::CorporateConfig::load()
+        .is_ok_and(|config| super::policies::CorporateRules::load(&config.domain).is_err())
 }
 fn health_label(level: i32, vpn: bool) -> &'static str {
     match level {
@@ -178,10 +279,14 @@ pub struct Snapshot {
     pub pass: String,
     pub band: i32,
     pub devices: Vec<Device>,
+    pub warp_status: Option<bool>,
     pub corporate_running: bool,
     pub corporate_enforced: bool,
     pub corporate_counts: (usize, usize, usize),
     pub corporate_diag: Option<hotsoul_core::corporate::CorporateDiagnosticReport>,
+    pub saved_devices: Vec<OfflineRule>,
+    pub corporate_rules_rejected: bool,
+    pub route_warning: bool,
 }
 pub struct Engine {
     manager: Manager,
@@ -242,6 +347,12 @@ impl Engine {
                 .as_ref()
                 .and_then(|s| s.failure())
                 .unwrap_or_else(|| "Wi-Fi Direct stopped. Restart sharing.".to_string());
+            if ap.server.as_ref().is_some_and(|s| s.corporate_running()) {
+                crate::diagnostics::append_log(
+                    "corporate.log",
+                    &format!("hotspot adapter or router session lost: {reason}"),
+                );
+            }
             self.direct.take();
             return Err(reason.into());
         }
@@ -428,6 +539,13 @@ impl Engine {
                 )
             })
             .unwrap_or((false, false, (0, 0, 0)));
+        let saved_devices = collect_offline_rules(&devices);
+        let corporate_rules_rejected = corporate_rules_rejected();
+        let route_warning = self
+            .direct
+            .as_ref()
+            .and_then(|d| d.server.as_ref())
+            .is_some_and(|s| s.route_warning());
         Ok(Snapshot {
             lan,
             dhcp: if !on {
@@ -447,10 +565,14 @@ impl Engine {
             pass,
             band,
             devices,
+            warp_status: server.and_then(|s| s.warp_status()),
             corporate_running,
             corporate_enforced,
             corporate_counts,
             corporate_diag: self.last_corporate_diag.clone(),
+            saved_devices,
+            corporate_rules_rejected,
+            route_warning,
         })
     }
     pub fn apply(&mut self, cmd: Command) -> Result<()> {
@@ -520,12 +642,22 @@ impl Engine {
                     }
                     let config = hotsoul_core::corporate::CorporateConfig::load().map_err(
                         |error| -> Box<dyn std::error::Error> {
+                            crate::diagnostics::append_log(
+                                "corporate.log",
+                                &format!("startup rejected corporate configuration: {error}"),
+                            );
                             format!("Corporate configuration invalid: {error}").into()
                         },
                     )?;
                     config
                         .validate()
                         .map_err(|error| -> Box<dyn std::error::Error> {
+                            crate::diagnostics::append_log(
+                                "corporate.log",
+                                &format!(
+                                    "startup rejected invalid corporate configuration: {error}"
+                                ),
+                            );
                             format!("Corporate configuration invalid: {error}").into()
                         })?;
                     Some(config)
@@ -540,8 +672,22 @@ impl Engine {
                     let s = super::adapter::sources()
                         .into_iter()
                         .find(|s| s.name == choice)
-                        .ok_or("Selected adapter disconnected.")?;
+                        .ok_or_else(|| -> Box<dyn std::error::Error> {
+                            if corporate_requested {
+                                crate::diagnostics::append_log(
+                                    "corporate.log",
+                                    "startup blocked: selected upstream adapter disconnected",
+                                );
+                            }
+                            "Selected adapter disconnected.".into()
+                        })?;
                     if expected.is_some_and(|id| id != s.id) {
+                        if corporate_requested {
+                            crate::diagnostics::append_log(
+                                "corporate.log",
+                                "startup blocked: original upstream adapter unavailable",
+                            );
+                        }
                         return Err("Original adapter unavailable.".into());
                     }
                     if vpn_only && windows_dhcp {
@@ -895,6 +1041,16 @@ impl Engine {
                     rules.save()?;
                 }
             }
+            Command::ForgetDevice(mac) => {
+                if let Some(server) = self.direct.as_ref().and_then(|ap| ap.server.as_ref()) {
+                    server.forget_device(&mac)?;
+                } else {
+                    let id = super::policies::mac(&mac).ok_or("Invalid MAC.")?;
+                    super::policies::forget_saved_mac(id)?;
+                    self.saved_ics = None;
+                    self.rules.remove(&mac);
+                }
+            }
             Command::TestCorporate(choice) => {
                 let config = hotsoul_core::corporate::CorporateConfig::load()
                     .map_err(|error| -> Box<dyn std::error::Error> { error.into() })?;
@@ -1058,6 +1214,10 @@ pub fn probe(cycle: bool) -> Result<()> {
     Ok(())
 }
 
+fn elevation_data_directory_arg(directory: &std::path::Path) -> String {
+    format!(" --data-dir=\"{}\"", directory.display())
+}
+
 pub fn bind(
     ui: &crate::Dashboard,
 ) -> (
@@ -1136,7 +1296,7 @@ pub fn bind(
                 args.push_str(" --corporate");
             }
             if let Some(directory) = crate::config::Config::names_path().parent() {
-                args.push_str(&format!(" --data-dir=\"{}\"", directory.display()));
+                args.push_str(&elevation_data_directory_arg(directory));
             }
             let params: Vec<u16> = args.trim().encode_utf16().chain(Some(0)).collect();
             let result = unsafe {
@@ -1220,7 +1380,10 @@ pub fn bind(
             }
             if matches!(
                 cmd,
-                Command::Policy(..) | Command::Access(..) | Command::ForgetOffline
+                Command::Policy(..)
+                    | Command::Access(..)
+                    | Command::ForgetOffline
+                    | Command::ForgetDevice(_)
             ) && !ui.get_admin()
             {
                 ui.set_note("Use Run as administrator for rules.".into());
@@ -1238,6 +1401,7 @@ pub fn bind(
                 Command::Save(..) => (0, "Saving hotspot settings…"),
                 Command::TestCorporate(_) => (0, "Testing corporate connectivity…"),
                 Command::ForgetOffline => (0, "Clearing offline permissions…"),
+                Command::ForgetDevice(_) => (0, "Removing saved device rule…"),
                 _ => (0, "Applying device policy…"),
             };
             CANCEL_START.store(false, Ordering::Release);
@@ -1338,6 +1502,8 @@ pub fn bind(
     });
     let forget = handler();
     ui.on_forget_offline(move || forget(Command::ForgetOffline));
+    let forget_device = handler();
+    ui.on_forget_device(move |mac| forget_device(Command::ForgetDevice(mac.to_string())));
     let test_corporate = handler();
     let test_ui = ui.as_weak();
     ui.on_test_corporate(move || {
@@ -1447,6 +1613,9 @@ pub fn bind(
             corp_enforced: bool,
             corp_counts: (usize, usize, usize),
             corp_diag: Option<hotsoul_core::corporate::CorporateDiagnosticReport>,
+            saved_devices: Vec<OfflineRule>,
+            corp_rules_rejected: bool,
+            route_warning: bool,
         }
         let mut last_ui: Option<LastUiState> = None;
         let mut session_log = std::env::args()
@@ -1639,6 +1808,12 @@ pub fn bind(
                     corp_enforced: false,
                     corp_counts: (0, 0, 0),
                     corp_diag: last_ui.as_ref().and_then(|u| u.corp_diag.clone()),
+                    saved_devices: last_ui
+                        .as_ref()
+                        .map(|u| u.saved_devices.clone())
+                        .unwrap_or_default(),
+                    corp_rules_rejected: last_ui.as_ref().is_some_and(|u| u.corp_rules_rejected),
+                    route_warning: last_ui.as_ref().is_some_and(|u| u.route_warning),
                 }
             } else if let Some(s) = &state {
                 LastUiState {
@@ -1649,7 +1824,11 @@ pub fn bind(
                             super::adapter::SourceKind::detect(&s.source, "", 6, false).is_vpn();
                         health_label(0, vpn)
                     } else {
-                        connectivity(&s.source)
+                        match s.warp_status {
+                            Some(true) => "WARP on",
+                            Some(false) => "WARP off",
+                            None => connectivity(&s.source),
+                        }
                     },
                     lan: s.lan.clone(),
                     dhcp: s.dhcp,
@@ -1670,6 +1849,9 @@ pub fn bind(
                     corp_enforced: s.corporate_enforced,
                     corp_counts: s.corporate_counts,
                     corp_diag: s.corporate_diag.clone(),
+                    saved_devices: s.saved_devices.clone(),
+                    corp_rules_rejected: s.corporate_rules_rejected,
+                    route_warning: s.route_warning,
                 }
             } else {
                 LastUiState {
@@ -1693,6 +1875,12 @@ pub fn bind(
                     corp_enforced: false,
                     corp_counts: (0, 0, 0),
                     corp_diag: last_ui.as_ref().and_then(|u| u.corp_diag.clone()),
+                    saved_devices: last_ui
+                        .as_ref()
+                        .map(|u| u.saved_devices.clone())
+                        .unwrap_or_default(),
+                    corp_rules_rejected: last_ui.as_ref().is_some_and(|u| u.corp_rules_rejected),
+                    route_warning: last_ui.as_ref().is_some_and(|u| u.route_warning),
                 }
             };
             let ui_differs = last_ui.as_ref() != Some(&next_ui);
@@ -1753,11 +1941,16 @@ pub fn bind(
                 let clients_v = prev
                     .is_none_or(|u| u.clients != next_ui.clients)
                     .then(|| next_ui.clients.clone());
+                let saved_v = prev
+                    .is_none_or(|u| u.saved_devices != next_ui.saved_devices)
+                    .then(|| next_ui.saved_devices.clone());
                 let corp_changed = prev.is_none_or(|u| {
                     u.corp_running != next_ui.corp_running
                         || u.corp_enforced != next_ui.corp_enforced
                         || u.corp_counts != next_ui.corp_counts
                         || u.corp_diag != next_ui.corp_diag
+                        || u.corp_rules_rejected != next_ui.corp_rules_rejected
+                        || u.route_warning != next_ui.route_warning
                 });
                 let corp_v = corp_changed.then(|| {
                     let diag = next_ui.corp_diag.clone();
@@ -1771,6 +1964,10 @@ pub fn bind(
                             }
                         })
                         .unwrap_or("Unchecked");
+                    let dns_error = diag
+                        .as_ref()
+                        .map(|d| d.dns_error.clone())
+                        .unwrap_or_default();
                     let discovery = diag
                         .as_ref()
                         .map(|d| {
@@ -1805,6 +2002,10 @@ pub fn bind(
                             }
                         })
                         .unwrap_or("Unchecked");
+                    let rules_rejected = next_ui.corp_rules_rejected
+                        || diag.as_ref().is_some_and(|d| d.saved_rules_rejected);
+                    let route_warning =
+                        next_ui.route_warning || diag.as_ref().is_some_and(|d| d.route_warning);
                     (
                         next_ui.corp_running,
                         next_ui.corp_enforced,
@@ -1814,6 +2015,9 @@ pub fn bind(
                         dcs,
                         dns_conflicts.to_string(),
                         overlap.to_string(),
+                        dns_error,
+                        rules_rejected,
+                        route_warning,
                     )
                 });
                 let ok = problem.is_none();
@@ -1875,6 +2079,9 @@ pub fn bind(
                             dcs,
                             dns_conflicts,
                             overlap,
+                            dns_error,
+                            rules_rejected,
+                            route_warning,
                         )) = corp_v
                         {
                             ui.set_corp_running(running);
@@ -1882,11 +2089,38 @@ pub fn bind(
                             ui.set_corp_corporate_count(counts.0 as i32);
                             ui.set_corp_internet_count(counts.1 as i32);
                             ui.set_corp_blocked_count(counts.2 as i32);
-                            ui.set_corp_dns_status(dns.into());
+                            let short_dns_error = dns_error
+                                .split(" (")
+                                .next()
+                                .unwrap_or(dns_error.as_str())
+                                .to_string();
+                            ui.set_corp_dns_status(
+                                if dns == "Unreachable" && !dns_error.is_empty() {
+                                    format!("Unreachable: {short_dns_error}").into()
+                                } else {
+                                    dns.into()
+                                },
+                            );
+                            ui.set_corp_dns_error(dns_error.into());
                             ui.set_corp_discovery_status(discovery.into());
                             ui.set_corp_dc_status(dcs.into());
                             ui.set_corp_dns_conflicts(dns_conflicts.into());
                             ui.set_corp_subnet_overlap(overlap.into());
+                            ui.set_corp_rules_rejected(rules_rejected);
+                            ui.set_corp_route_warning(route_warning);
+                        }
+                        if let Some(saved) = saved_v {
+                            let list: Vec<crate::SavedDevice> = saved
+                                .iter()
+                                .map(|rule| crate::SavedDevice {
+                                    mac: rule.mac.as_str().into(),
+                                    label: rule.label.as_str().into(),
+                                })
+                                .collect();
+                            ui.set_saved_devices(slint::ModelRc::from(list.as_slice()));
+                            if list.is_empty() {
+                                ui.set_saved_open(false);
+                            }
                         }
                         if let Some(devices) = clients_v {
                             let list: Vec<crate::Client> = devices

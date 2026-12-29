@@ -1,5 +1,5 @@
 //! Keep opt-in diagnostics out of the checkout and the release directory.
-use std::{fs, path::PathBuf, sync::OnceLock};
+use std::{fs, io::Write, path::PathBuf, sync::OnceLock};
 
 pub fn path(name: &str) -> PathBuf {
     static DIRECTORY: OnceLock<PathBuf> = OnceLock::new();
@@ -26,4 +26,24 @@ pub fn path(name: &str) -> PathBuf {
 #[cfg(windows)]
 pub fn new_log(name: &str) -> Option<fs::File> {
     fs::File::create_new(path(name)).ok()
+}
+
+/// Append one sanitized line to a local diagnostics log. Used for startup and
+/// enforcement events without blocking the caller if the directory is read-only.
+pub fn append_log(name: &str, message: &str) {
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or_default();
+    let clean: String = message
+        .chars()
+        .map(|c| if c == '\r' || c == '\n' { ' ' } else { c })
+        .collect();
+    if let Ok(mut file) = fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path(name))
+    {
+        let _ = writeln!(file, "{stamp} {clean}");
+    }
 }
