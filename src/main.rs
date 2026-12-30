@@ -409,6 +409,36 @@ fn corporate_from_fields(
     Ok(config)
 }
 
+fn corporate_from_ui(u: &Dashboard) -> Result<hotsoul_core::corporate::CorporateConfig, String> {
+    let dns_rows: Vec<String> = u
+        .get_corp_dns_list()
+        .iter()
+        .map(|value| value.to_string())
+        .collect();
+    let approved_rows: Vec<(String, String)> = u
+        .get_corp_approved_list()
+        .iter()
+        .map(|row| (row.network.to_string(), row.ports.to_string()))
+        .collect();
+    let mut config = corporate_from_fields(
+        u.get_corp_domain().as_str(),
+        &dns_rows,
+        u.get_corp_dcs().as_str(),
+        u.get_corp_protected().as_str(),
+        u.get_corp_internet_dns().as_str(),
+        &approved_rows,
+        u.get_corp_rpc_start().as_str(),
+        u.get_corp_rpc_end().as_str(),
+        u.get_corp_public_dns(),
+        u.get_corp_default_blocked(),
+        u.get_corp_protect_internal(),
+        u.get_corp_prevent_guest_dns(),
+        u.get_corp_stop_on_failure(),
+    )?;
+    config.warp_internet = u.get_corp_warp_internet();
+    Ok(config)
+}
+
 fn set_corporate_fields(ui: &Dashboard, config: &hotsoul_core::corporate::CorporateConfig) {
     ui.set_corp_domain(config.domain.clone().into());
     let dns_rows: Vec<SharedString> = config
@@ -1002,35 +1032,7 @@ fn run() -> Result<(), slint::PlatformError> {
             u.set_corp_status("Turn off sharing to change corporate settings.".into());
             return;
         }
-        let dns_rows: Vec<String> = u
-            .get_corp_dns_list()
-            .iter()
-            .map(|value| value.to_string())
-            .collect();
-        let approved_rows: Vec<(String, String)> = u
-            .get_corp_approved_list()
-            .iter()
-            .map(|row| (row.network.to_string(), row.ports.to_string()))
-            .collect();
-        let built = corporate_from_fields(
-            u.get_corp_domain().as_str(),
-            &dns_rows,
-            u.get_corp_dcs().as_str(),
-            u.get_corp_protected().as_str(),
-            u.get_corp_internet_dns().as_str(),
-            &approved_rows,
-            u.get_corp_rpc_start().as_str(),
-            u.get_corp_rpc_end().as_str(),
-            u.get_corp_public_dns(),
-            u.get_corp_default_blocked(),
-            u.get_corp_protect_internal(),
-            u.get_corp_prevent_guest_dns(),
-            u.get_corp_stop_on_failure(),
-        );
-        match built.map(|mut config| {
-            config.warp_internet = u.get_corp_warp_internet();
-            config
-        }) {
+        match corporate_from_ui(&u) {
             Ok(config) => match config.save() {
                 Ok(()) => u.set_corp_status(
                     "Corporate settings saved. Review and Save is required before starting.".into(),
@@ -1075,28 +1077,7 @@ fn run() -> Result<(), slint::PlatformError> {
                     .collect();
                 u.set_corp_dns_list(ModelRc::new(VecModel::from(rows)));
             }
-            let mut networks: Vec<hotsoul_core::corporate::Ipv4Network> = suggestion
-                .routes
-                .iter()
-                .copied()
-                .filter(|network| {
-                    let address = network.network();
-                    network.prefix() <= 30
-                        && !address.is_unspecified()
-                        && !address.is_loopback()
-                        && !address.is_multicast()
-                        && !address.is_broadcast()
-                        && !address.is_link_local()
-                })
-                .collect();
-            if networks.is_empty()
-                && let Some(network) = hotsoul_core::corporate::Ipv4Network::new(
-                    suggestion.address,
-                    suggestion.prefix,
-                )
-            {
-                networks.push(network);
-            }
+            let networks = suggestion.routes;
             if !networks.is_empty() {
                 u.set_corp_protected(
                     networks
@@ -2133,8 +2114,8 @@ fn corporate_settings_build_validated_profile() {
         "10.10.0.0/16, 203.0.113.0/24",
         "1.1.1.1, 8.8.8.8",
         &approved_rows,
-        "49152",
-        "65535",
+        "50000",
+        "55000",
         true,
         true,
         true,
@@ -2144,8 +2125,8 @@ fn corporate_settings_build_validated_profile() {
     .unwrap();
     assert_eq!(config.domain, "corp.example.com");
     assert_eq!(config.dns_servers.len(), 3);
-    assert_eq!(config.dynamic_rpc_start, 49152);
-    assert_eq!(config.dynamic_rpc_end, 65535);
+    assert_eq!(config.dynamic_rpc_start, 50000);
+    assert_eq!(config.dynamic_rpc_end, 55000);
     assert_eq!(config.approved_resources[0].ports, vec![443, 445]);
     assert!(config.default_blocked);
     assert!(config.corporate_public_dns);

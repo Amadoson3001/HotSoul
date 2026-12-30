@@ -358,6 +358,7 @@ struct UdpRetry {
 struct UdpFlow {
     uplink: Uplink,
     socket: UdpSocket,
+    resolver: Ip,
     last: Instant,
     retry: Option<UdpRetry>,
 }
@@ -1373,18 +1374,38 @@ impl Gateway {
         if let Some(u) = udp {
             let Some(k) = flow_key else { return };
             let resolvers = dns_resolvers.unwrap_or_else(|| vec![dst]);
-            let retry_payload = (relay_dns && resolvers.len() > 1).then(|| u.payload().to_vec());
+            let stale = relay_dns
+                && self
+                    .udp
+                    .get(&k)
+                    .is_some_and(|flow| !resolvers.contains(&flow.resolver));
+            if stale {
+                self.udp.remove(&k);
+            }
             if let Some(flow) = self.udp.get_mut(&k) {
                 if flow.socket.send(u.payload()).is_ok() {
                     self.stats.udp_sent += 1;
                     flow.last = now;
-                    if let Some(payload) = retry_payload {
-                        flow.retry = Some(UdpRetry {
-                            payload,
-                            resolvers: resolvers.clone(),
-                            next: 1,
-                            next_at: now + Duration::from_millis(700),
-                        });
+                    if relay_dns && resolvers.len() > 1 {
+                        let pos = resolvers
+                            .iter()
+                            .position(|r| *r == flow.resolver)
+                            .unwrap_or(0);
+                        let remaining: Vec<Ip> = resolvers
+                            .iter()
+                            .cycle()
+                            .skip(pos + 1)
+                            .take(resolvers.len().saturating_sub(1))
+                            .copied()
+                            .collect();
+                        if !remaining.is_empty() {
+                            flow.retry = Some(UdpRetry {
+                                payload: u.payload().to_vec(),
+                                resolvers: remaining,
+                                next: 0,
+                                next_at: now + Duration::from_millis(700),
+                            });
+                        }
                     }
                 } else {
                     self.udp.remove(&k);
@@ -1406,15 +1427,20 @@ impl Gateway {
                     let sock: UdpSocket = s.into();
                     if sock.send(u.payload()).is_ok() {
                         self.stats.udp_sent += 1;
-                        let retry = retry_payload.clone().map(|payload| UdpRetry {
-                            payload,
-                            resolvers: resolvers.clone(),
-                            next: index + 1,
-                            next_at: now + Duration::from_millis(700),
-                        });
+                        let retry = if relay_dns && index + 1 < resolvers.len() {
+                            Some(UdpRetry {
+                                payload: u.payload().to_vec(),
+                                resolvers: resolvers[index + 1..].to_vec(),
+                                next: 0,
+                                next_at: now + Duration::from_millis(700),
+                            })
+                        } else {
+                            None
+                        };
                         created = Some(UdpFlow {
                             uplink,
                             socket: sock,
+                            resolver: *resolver,
                             last: now,
                             retry,
                         });
@@ -1686,6 +1712,7 @@ impl Gateway {
                             let sock: UdpSocket = s.into();
                             if sock.send(&retry.payload).is_ok() {
                                 flow.socket = sock;
+                                flow.resolver = target;
                                 flow.last = now;
                             }
                         }
@@ -2683,6 +2710,43 @@ mod tests {
         // regular policy denies host loopback (covered by policy unit tests).
         assert!(g.set_access(PHONE, IP, CorporateAccess::InternetOnly));
         assert!(g.udp.is_empty() && g.tcp.is_empty());
+    }
+
+    #[test]
+    fn corporate_udp_dns_retry_rotates_on_reused_source_port() {
+        let mut g = router();
+        let mut config = corporate_config();
+        config.dns_servers = vec![Ip::new(127, 0, 0, 2), Ip::new(127, 0, 0, 3)];
+        g.configure_corporate_unchecked(config);
+        assert!(g.set_access(PHONE, IP, CorporateAccess::Corporate));
+        let query = dns_query("dc01.corp.example.com");
+        let start = Instant::now();
+        g.input_at(&udp_frame(IP, 45001, GW, 53, &query), start);
+        let key = Flow {
+            protocol: Protocol::Udp,
+            source: Addr::new(IP, 45001),
+            destination: Addr::new(GW, 53),
+        };
+        let flow = g.udp.get(&key).expect("UDP DNS flow created");
+        assert_eq!(flow.resolver, Ip::new(127, 0, 0, 2));
+        let retry = flow.retry.as_ref().expect("retry scheduled");
+        assert_eq!(retry.resolvers, vec![Ip::new(127, 0, 0, 3)]);
+        assert_eq!(retry.next, 0);
+
+        // Expire the timer and exercise the actual socket replacement.
+        g.udp.get_mut(&key).unwrap().retry.as_mut().unwrap().next_at = start;
+        g.tick();
+        assert_eq!(g.udp[&key].resolver, Ip::new(127, 0, 0, 3));
+        g.input_at(
+            &udp_frame(IP, 45001, GW, 53, &query),
+            start + Duration::from_secs(1),
+        );
+        let retry = g.udp[&key]
+            .retry
+            .as_ref()
+            .expect("retry rescheduled on reuse");
+        assert_eq!(retry.resolvers, vec![Ip::new(127, 0, 0, 2)]);
+        assert_eq!(retry.next, 0);
     }
 
     #[test]

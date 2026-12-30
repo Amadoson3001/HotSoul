@@ -198,6 +198,97 @@ fn profile_hot_soul_directory(drive: &str, user: &str) -> Option<std::path::Path
     )))
 }
 
+fn format_sid_bytes(sid: &[u8]) -> Option<String> {
+    if sid.len() < 8 {
+        return None;
+    }
+    let revision = sid[0];
+    let sub_count = sid[1] as usize;
+    if sub_count > 15 || sid.len() < 8 + 4 * sub_count {
+        return None;
+    }
+    let mut authority = 0u64;
+    for &byte in &sid[2..8] {
+        authority = (authority << 8) | byte as u64;
+    }
+    let mut out = format!("S-{revision}-{authority}");
+    for i in 0..sub_count {
+        let start = 8 + i * 4;
+        let sub = u32::from_le_bytes([sid[start], sid[start + 1], sid[start + 2], sid[start + 3]]);
+        out.push('-');
+        out.push_str(&sub.to_string());
+    }
+    Some(out)
+}
+
+fn profile_directory_for_account(account: &str) -> Option<std::path::PathBuf> {
+    use std::path::PathBuf;
+    use windows_sys::Win32::{
+        Security::LookupAccountNameW,
+        System::Registry::{HKEY_LOCAL_MACHINE, RRF_RT_REG_EXPAND_SZ, RRF_RT_REG_SZ, RegGetValueW},
+    };
+    let wide_account: Vec<u16> = account.encode_utf16().chain(Some(0)).collect();
+    let mut sid_len = 0u32;
+    let mut domain_len = 0u32;
+    let mut sid_use = 0i32;
+    unsafe {
+        LookupAccountNameW(
+            null_mut(),
+            wide_account.as_ptr(),
+            null_mut(),
+            &mut sid_len,
+            null_mut(),
+            &mut domain_len,
+            &mut sid_use,
+        );
+    }
+    if sid_len == 0 || sid_len > 256 || domain_len > 512 {
+        return None;
+    }
+    let mut sid_buf = vec![0u8; sid_len as usize];
+    let mut domain_buf = vec![0u16; domain_len.max(1) as usize];
+    let ok = unsafe {
+        LookupAccountNameW(
+            null_mut(),
+            wide_account.as_ptr(),
+            sid_buf.as_mut_ptr().cast(),
+            &mut sid_len,
+            domain_buf.as_mut_ptr(),
+            &mut domain_len,
+            &mut sid_use,
+        )
+    };
+    if ok == 0 {
+        return None;
+    }
+    let sid_string = format_sid_bytes(&sid_buf[..sid_len as usize])?;
+    let key = format!("SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\ProfileList\\{sid_string}");
+    let key_wide: Vec<u16> = key.encode_utf16().chain(Some(0)).collect();
+    let value_wide: Vec<u16> = "ProfileImagePath".encode_utf16().chain(Some(0)).collect();
+    let mut path_buf = [0u16; 512];
+    let mut bytes = (path_buf.len() * 2) as u32;
+    let code = unsafe {
+        RegGetValueW(
+            HKEY_LOCAL_MACHINE,
+            key_wide.as_ptr(),
+            value_wide.as_ptr(),
+            RRF_RT_REG_SZ | RRF_RT_REG_EXPAND_SZ,
+            null_mut(),
+            path_buf.as_mut_ptr().cast(),
+            &mut bytes,
+        )
+    };
+    if code != 0 {
+        return None;
+    }
+    let len = path_buf
+        .iter()
+        .position(|&c| c == 0)
+        .unwrap_or(path_buf.len());
+    let path = PathBuf::from(String::from_utf16(&path_buf[..len]).ok()?);
+    path.is_absolute().then_some(path)
+}
+
 /// Normal user's HotSoul data directory for the interactive desktop session.
 /// When a standard user launches an elevated helper with different admin
 /// credentials, the elevated token's LOCALAPPDATA points at the admin profile;
@@ -207,6 +298,7 @@ pub fn interactive_user_data_directory() -> Option<std::path::PathBuf> {
     use std::ffi::c_void;
     const WTS_CURRENT_SESSION: u32 = u32::MAX;
     const WTS_USERNAME: i32 = 5;
+    const WTS_DOMAIN_NAME: i32 = 7;
     #[link(name = "wtsapi32")]
     unsafe extern "system" {
         fn WTSQuerySessionInformationW(
@@ -218,36 +310,37 @@ pub fn interactive_user_data_directory() -> Option<std::path::PathBuf> {
         ) -> i32;
         fn WTSFreeMemory(memory: *mut c_void);
     }
-    let mut buffer: *mut u16 = std::ptr::null_mut();
-    let mut bytes = 0u32;
-    let ok = unsafe {
-        WTSQuerySessionInformationW(
-            std::ptr::null_mut(),
-            WTS_CURRENT_SESSION,
-            WTS_USERNAME,
-            &mut buffer,
-            &mut bytes,
-        )
-    };
-    if ok == 0 || buffer.is_null() {
-        return None;
-    }
-    let length = (bytes as usize / 2).min(256);
-    let mut units = Vec::with_capacity(length);
-    unsafe {
-        for index in 0..length {
-            let value = *buffer.add(index);
-            if value == 0 {
-                break;
-            }
-            units.push(value);
+    let query_wts = |info_class: i32| -> Option<String> {
+        let mut buffer: *mut u16 = std::ptr::null_mut();
+        let mut bytes = 0u32;
+        let ok = unsafe {
+            WTSQuerySessionInformationW(
+                std::ptr::null_mut(),
+                WTS_CURRENT_SESSION,
+                info_class,
+                &mut buffer,
+                &mut bytes,
+            )
+        };
+        if ok == 0 || buffer.is_null() {
+            return None;
         }
-        WTSFreeMemory(buffer.cast());
+        let units = unsafe { std::slice::from_raw_parts(buffer, bytes as usize / 2) };
+        let text = wts_profile_username(units);
+        unsafe { WTSFreeMemory(buffer.cast()) };
+        text
+    };
+    let user = query_wts(WTS_USERNAME)?;
+    let profile = match query_wts(WTS_DOMAIN_NAME) {
+        Some(domain) => profile_directory_for_account(&format!("{domain}\\{user}")),
+        None => profile_directory_for_account(&user),
+    };
+    if let Some(path) = profile {
+        let local = path.join("AppData").join("Local");
+        return local.is_dir().then(|| local.join("HotSoul"));
     }
-    let user = wts_profile_username(&units)?;
-    let drive = std::env::var_os("SystemDrive")
-        .map(|value| value.to_string_lossy().into_owned())
-        .unwrap_or_else(|| "C:".to_string());
+    // Only use a guessed profile path if HotSoul already exists there.
+    let drive = std::env::var("SystemDrive").unwrap_or_else(|_| "C:".into());
     let directory = profile_hot_soul_directory(&drive, &user)?;
     directory.is_dir().then_some(directory)
 }
@@ -477,6 +570,12 @@ pub fn suggest_corporate(source: &Source) -> Option<CorporateSuggestion> {
     if let Some(routes) = routes_for(source.index) {
         suggestion.routes = routes;
     }
+    if suggestion.routes.is_empty()
+        && let Some(network) =
+            hotsoul_core::corporate::Ipv4Network::new(suggestion.address, suggestion.prefix)
+    {
+        suggestion.routes = filter_suggested_routes([network]);
+    }
     Some(suggestion)
 }
 
@@ -543,6 +642,31 @@ pub fn verify_uplink_route(index: u32, ip: Ipv4Addr) -> RouteCheck {
     }
 }
 
+fn filter_suggested_routes(
+    routes: impl IntoIterator<Item = hotsoul_core::corporate::Ipv4Network>,
+) -> Vec<hotsoul_core::corporate::Ipv4Network> {
+    let mut out = Vec::new();
+    for network in routes {
+        let address = network.network();
+        if !(8..=30).contains(&network.prefix())
+            || address.is_unspecified()
+            || address.is_loopback()
+            || address.is_multicast()
+            || address.is_broadcast()
+            || address.is_link_local()
+        {
+            continue;
+        }
+        if !out.contains(&network) {
+            out.push(network);
+            if out.len() >= 16 {
+                break;
+            }
+        }
+    }
+    out
+}
+
 pub fn routes_for(index: u32) -> Option<Vec<hotsoul_core::corporate::Ipv4Network>> {
     let mut table = null_mut();
     let mut routes = Vec::new();
@@ -567,15 +691,13 @@ pub fn routes_for(index: u32) -> Option<Vec<hotsoul_core::corporate::Ipv4Network
             );
             if let Some(network) =
                 hotsoul_core::corporate::Ipv4Network::new(ip, row.DestinationPrefix.PrefixLength)
-                && !routes.contains(&network)
             {
                 routes.push(network);
             }
         }
         FreeMibTable(table.cast());
     }
-    routes.truncate(16);
-    Some(routes)
+    Some(filter_suggested_routes(routes))
 }
 
 pub fn best_source(exclude_index: u32) -> Option<Source> {
@@ -1011,6 +1133,50 @@ fn route_check_warns_on_invalid_or_overlapping_paths() {
 }
 
 #[test]
+fn filter_suggested_routes_excludes_host_and_split_default_routes() {
+    use hotsoul_core::corporate::Ipv4Network;
+    let mut raw: Vec<Ipv4Network> = (1..=20)
+        .map(|i| format!("10.99.0.{i}/32").parse().unwrap())
+        .collect();
+    let extra: [Ipv4Network; 9] = [
+        "0.0.0.0/0".parse().unwrap(),
+        "0.0.0.0/1".parse().unwrap(),
+        "128.0.0.0/1".parse().unwrap(),
+        "127.0.0.0/8".parse().unwrap(),
+        "169.254.0.0/16".parse().unwrap(),
+        "224.0.0.0/4".parse().unwrap(),
+        "10.10.0.0/16".parse().unwrap(),
+        "10.10.0.0/16".parse().unwrap(),
+        "172.16.5.0/24".parse().unwrap(),
+    ];
+    raw.extend(extra);
+    let filtered = filter_suggested_routes(raw);
+    assert_eq!(
+        filtered,
+        vec![
+            "10.10.0.0/16".parse().unwrap(),
+            "172.16.5.0/24".parse().unwrap(),
+        ]
+    );
+}
+
+#[test]
+fn format_sid_bytes_validates_and_formats() {
+    // S-1-5-21-1000-2000-3000-1001
+    let mut sid = vec![1, 5, 0, 0, 0, 0, 0, 5];
+    for sub in [21u32, 1000, 2000, 3000, 1001] {
+        sid.extend_from_slice(&sub.to_le_bytes());
+    }
+    assert_eq!(
+        format_sid_bytes(&sid).as_deref(),
+        Some("S-1-5-21-1000-2000-3000-1001")
+    );
+    assert!(format_sid_bytes(&[1, 1, 0, 0, 0, 0, 0]).is_none()); // too short
+    assert!(format_sid_bytes(&[1, 16, 0, 0, 0, 0, 0, 5]).is_none()); // >15 sub-authorities
+    assert!(format_sid_bytes(&[1, 2, 0, 0, 0, 0, 0, 5, 1, 0, 0, 0]).is_none()); // truncated
+}
+
+#[test]
 fn split_default_routes_are_recognized() {
     assert!(is_default_or_split_route(0, Ipv4Addr::UNSPECIFIED));
     assert!(is_default_or_split_route(1, Ipv4Addr::UNSPECIFIED));
@@ -1070,7 +1236,8 @@ fn interactive_wts_data_directory_is_safe_when_available() {
             directory.file_name().and_then(|name| name.to_str()),
             Some("HotSoul")
         );
-        assert!(directory.is_dir());
+        assert!(directory.parent().unwrap().is_dir());
+        assert!(directory.ends_with(r"AppData\Local\HotSoul"));
     }
 }
 

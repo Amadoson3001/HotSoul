@@ -129,7 +129,10 @@ pub enum Command {
     Access(String, String, i32),
     ForgetOffline,
     ForgetDevice(String),
-    TestCorporate(String),
+    TestCorporate(
+        String,
+        Option<Box<hotsoul_core::corporate::CorporateConfig>>,
+    ),
 }
 #[derive(Clone, PartialEq, Debug)]
 pub struct Device {
@@ -347,7 +350,7 @@ impl Engine {
                 .as_ref()
                 .and_then(|s| s.failure())
                 .unwrap_or_else(|| "Wi-Fi Direct stopped. Restart sharing.".to_string());
-            if ap.server.as_ref().is_some_and(|s| s.corporate_running()) {
+            if ap.server.as_ref().is_some_and(|s| s.is_corporate()) {
                 crate::diagnostics::append_log(
                     "corporate.log",
                     &format!("hotspot adapter or router session lost: {reason}"),
@@ -487,6 +490,8 @@ impl Engine {
                             } else {
                                 format!("GW {}", server.gateway)
                             }
+                        } else if server.is_corporate() {
+                            "Corporate NAT stopped. Restart hotspot.".to_owned()
                         } else {
                             "DHCP stopped. Restart hotspot.".to_owned()
                         }
@@ -584,7 +589,7 @@ impl Engine {
             Command::Start(..)
                 | Command::Power(_)
                 | Command::StopHoldingBand(_)
-                | Command::TestCorporate(_)
+                | Command::TestCorporate(..)
         ) {
             self.last_corporate_diag = None;
         }
@@ -1051,9 +1056,12 @@ impl Engine {
                     self.rules.remove(&mac);
                 }
             }
-            Command::TestCorporate(choice) => {
-                let config = hotsoul_core::corporate::CorporateConfig::load()
-                    .map_err(|error| -> Box<dyn std::error::Error> { error.into() })?;
+            Command::TestCorporate(choice, draft_config) => {
+                let config = match draft_config {
+                    Some(config) => *config,
+                    None => hotsoul_core::corporate::CorporateConfig::load()
+                        .map_err(|error| -> Box<dyn std::error::Error> { error.into() })?,
+                };
                 config
                     .validate()
                     .map_err(|error| -> Box<dyn std::error::Error> { error.into() })?;
@@ -1399,7 +1407,7 @@ pub fn bind(
                 Command::Start(_, _, 0, _, _, _) => (1, "Starting Wi-Fi Direct…"),
                 Command::Start(..) => (1, "Preparing the Wi-Fi adapter…"),
                 Command::Save(..) => (0, "Saving hotspot settings…"),
-                Command::TestCorporate(_) => (0, "Testing corporate connectivity…"),
+                Command::TestCorporate(..) => (0, "Testing corporate connectivity…"),
                 Command::ForgetOffline => (0, "Clearing offline permissions…"),
                 Command::ForgetDevice(_) => (0, "Removing saved device rule…"),
                 _ => (0, "Applying device policy…"),
@@ -1508,12 +1516,19 @@ pub fn bind(
     let test_ui = ui.as_weak();
     ui.on_test_corporate(move || {
         if let Some(u) = test_ui.upgrade() {
-            let choice = if u.get_page() == 3 && u.get_network_settings() {
-                u.get_draft_choice().to_string()
+            let (choice, draft_config) = if u.get_page() == 3 && u.get_network_settings() {
+                match crate::corporate_from_ui(&u) {
+                    Ok(config) => (u.get_draft_choice().to_string(), Some(Box::new(config))),
+                    Err(error) => {
+                        u.set_corp_status(error.as_str().into());
+                        u.set_note(error.into());
+                        return;
+                    }
+                }
             } else {
-                u.get_choice().to_string()
+                (u.get_choice().to_string(), None)
             };
-            test_corporate(Command::TestCorporate(choice));
+            test_corporate(Command::TestCorporate(choice, draft_config));
         }
     });
     let weak = ui.as_weak();
@@ -1657,7 +1672,8 @@ pub fn bind(
                 Some(Command::Save(_, _, n, mobile, keep)) => Some((*n, *mobile, *keep)),
                 _ => None,
             };
-            let corporate_test_action = matches!(command.as_ref(), Some(Command::TestCorporate(_)));
+            let corporate_test_action =
+                matches!(command.as_ref(), Some(Command::TestCorporate(..)));
             let pending = command.take();
             let result = (|| -> Result<_> {
                 if !initialized {
@@ -1944,14 +1960,15 @@ pub fn bind(
                 let saved_v = prev
                     .is_none_or(|u| u.saved_devices != next_ui.saved_devices)
                     .then(|| next_ui.saved_devices.clone());
-                let corp_changed = prev.is_none_or(|u| {
-                    u.corp_running != next_ui.corp_running
-                        || u.corp_enforced != next_ui.corp_enforced
-                        || u.corp_counts != next_ui.corp_counts
-                        || u.corp_diag != next_ui.corp_diag
-                        || u.corp_rules_rejected != next_ui.corp_rules_rejected
-                        || u.route_warning != next_ui.route_warning
-                });
+                let corp_changed = corporate_test_action
+                    || prev.is_none_or(|u| {
+                        u.corp_running != next_ui.corp_running
+                            || u.corp_enforced != next_ui.corp_enforced
+                            || u.corp_counts != next_ui.corp_counts
+                            || u.corp_diag != next_ui.corp_diag
+                            || u.corp_rules_rejected != next_ui.corp_rules_rejected
+                            || u.route_warning != next_ui.route_warning
+                    });
                 let corp_v = corp_changed.then(|| {
                     let diag = next_ui.corp_diag.clone();
                     let dns = diag
@@ -2053,6 +2070,9 @@ pub fn bind(
                             ui.set_busy(false);
                         }
                         if let Some(error) = problem {
+                            if corporate_test_action {
+                                ui.set_corp_status(error.as_str().into());
+                            }
                             ui.set_note(error.into());
                             if !active && !ui.window().is_visible() {
                                 let _ = ui.show();
@@ -2084,6 +2104,16 @@ pub fn bind(
                             route_warning,
                         )) = corp_v
                         {
+                            if corporate_test_action && ok {
+                                let summary = if dns_conflicts == "Detected" {
+                                    "Test failed: conflicting DNS listener detected".to_string()
+                                } else if overlap == "Detected" {
+                                    "Test failed: subnet overlap detected".to_string()
+                                } else {
+                                    format!("DNS {dns} · SRV {discovery} · {dcs}")
+                                };
+                                ui.set_corp_status(summary.into());
+                            }
                             ui.set_corp_running(running);
                             ui.set_corp_enforced(enforced);
                             ui.set_corp_corporate_count(counts.0 as i32);

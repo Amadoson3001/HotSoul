@@ -719,12 +719,23 @@ impl Server {
                                 vpn_only,
                             )
                         });
-                        if vpn_only
-                            && adapter::listeners(53)?
-                                .iter()
-                                .any(|ip| ip.is_unspecified() || *ip == gateway)
-                        {
-                            return Err("Gateway DNS changed during VPN sharing.".into());
+                        if vpn_only || is_corporate {
+                            let conflicting = |listeners: Vec<Ipv4Addr>| {
+                                listeners
+                                    .iter()
+                                    .any(|ip| ip.is_unspecified() || *ip == gateway)
+                            };
+                            let udp_conflict = conflicting(adapter::listeners(53)?);
+                            let tcp_conflict =
+                                is_corporate && conflicting(adapter::tcp_listeners(53)?);
+                            if udp_conflict || tcp_conflict {
+                                return Err(if is_corporate {
+                                    "Conflicting DNS listener detected on hotspot gateway (UDP/TCP 53)."
+                                } else {
+                                    "Gateway DNS changed during VPN sharing."
+                                }
+                                .into());
+                            }
                         }
                         let next = if let Some(cand) = candidate {
                             if let Ok(mut name) = source_name_worker.lock() {
@@ -843,7 +854,7 @@ impl Server {
                             }
                         }
                         let after_check = Instant::now();
-                        next_check = if vpn_only {
+                        next_check = if vpn_only || is_corporate {
                             after_check + Duration::from_millis(500)
                         } else if early_checks == 0 {
                             early_checks = 1;
@@ -879,6 +890,9 @@ impl Server {
                 Ok(())
             };
             if let Err(e) = work() {
+                if is_corporate {
+                    router_state.lock().unwrap().fail_closed_corporate();
+                }
                 let _ = tx.send(Err(e.to_string()));
             }
             active.store(false, Ordering::Release);
@@ -975,11 +989,16 @@ impl Server {
             })
             .collect()
     }
-    pub fn corporate_running(&self) -> bool {
+    pub fn is_corporate(&self) -> bool {
         self.corporate_domain.is_some()
     }
+    pub fn corporate_running(&self) -> bool {
+        self.corporate_domain.is_some()
+            && self.running()
+            && self.g.lock().unwrap().corporate_configured()
+    }
     pub fn corporate_enforced(&self) -> bool {
-        self.corporate_domain.is_some() && self._corporate_guard.is_some()
+        self.corporate_running() && self._corporate_guard.is_some()
     }
     pub fn warp_status(&self) -> Option<bool> {
         self.g.lock().unwrap().warp_status()

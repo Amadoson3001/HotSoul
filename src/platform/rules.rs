@@ -286,6 +286,16 @@ unsafe fn iface_condition(luid: *mut u64) -> FWPM_FILTER_CONDITION0 {
         },
     }
 }
+unsafe fn forward_iface_condition(luid: *mut u64) -> FWPM_FILTER_CONDITION0 {
+    FWPM_FILTER_CONDITION0 {
+        fieldKey: FWPM_CONDITION_IP_FORWARD_INTERFACE,
+        matchType: FWP_MATCH_EQUAL,
+        conditionValue: FWP_CONDITION_VALUE0 {
+            r#type: FWP_UINT64,
+            Anonymous: FWP_CONDITION_VALUE0_0 { uint64: luid },
+        },
+    }
+}
 unsafe fn proto_condition(protocol: u8) -> FWPM_FILTER_CONDITION0 {
     FWPM_FILTER_CONDITION0 {
         fieldKey: FWPM_CONDITION_IP_PROTOCOL,
@@ -341,9 +351,38 @@ impl CorporateGuard {
                     FWPM_LAYER_OUTBOUND_TRANSPORT_V6,
                     "HotSoul corporate IPv6 outbound block",
                 ),
+                (
+                    FWPM_LAYER_INBOUND_IPPACKET_V6,
+                    "HotSoul corporate IPv6 packet inbound block",
+                ),
+                (
+                    FWPM_LAYER_OUTBOUND_IPPACKET_V6,
+                    "HotSoul corporate IPv6 packet outbound block",
+                ),
             ] {
                 let mut name = title(name);
                 let mut conditions = [iface_condition(&mut luid_value)];
+                add_corp_filter(
+                    guard.engine,
+                    layer,
+                    &mut name,
+                    &mut conditions,
+                    0x0FFF_FFFF_FFFF_FF00,
+                    FWP_ACTION_BLOCK,
+                )?;
+            }
+            for (layer, name) in [
+                (
+                    FWPM_LAYER_IPFORWARD_V4,
+                    "HotSoul corporate forward V4 egress block",
+                ),
+                (
+                    FWPM_LAYER_IPFORWARD_V6,
+                    "HotSoul corporate forward V6 egress block",
+                ),
+            ] {
+                let mut name = title(name);
+                let mut conditions = [forward_iface_condition(&mut luid_value)];
                 add_corp_filter(
                     guard.engine,
                     layer,

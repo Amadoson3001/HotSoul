@@ -329,17 +329,7 @@ impl CorporateConfig {
                     "Internet-only DNS must be a public unicast resolver: {address}"
                 ));
             }
-            if self.dns_servers.contains(address)
-                || self.domain_controllers.contains(address)
-                || self
-                    .approved_resources
-                    .iter()
-                    .any(|resource| resource.network.contains(*address))
-                || self
-                    .protected_networks
-                    .iter()
-                    .any(|network| network.contains(*address))
-            {
+            if self.address_overlaps_corporate(*address) {
                 return Err(format!(
                     "Internet-only DNS overlaps the corporate profile: {address}"
                 ));
@@ -389,6 +379,49 @@ impl CorporateConfig {
             return Err("Fail-closed enforcement must stay enabled for Corporate NAT.".into());
         }
         Ok(())
+    }
+
+    fn address_overlaps_corporate(&self, address: Ipv4Addr) -> bool {
+        self.dns_servers.contains(&address)
+            || self.domain_controllers.contains(&address)
+            || self
+                .approved_resources
+                .iter()
+                .any(|resource| resource.network.contains(address))
+            || self
+                .protected_networks
+                .iter()
+                .any(|network| network.contains(address))
+    }
+
+    /// True if any configured internet-only DNS resolver overlaps the
+    /// corporate DNS servers, domain controllers, protected networks, or
+    /// approved resources.
+    pub fn has_internal_overlap(&self) -> bool {
+        self.internet_dns
+            .iter()
+            .any(|&address| self.address_overlaps_corporate(address))
+    }
+
+    /// True if any configured corporate endpoint, internet DNS resolver,
+    /// protected network, or approved resource overlaps the hotspot /24.
+    pub fn has_gateway_overlap(&self, gateway: Ipv4Addr) -> bool {
+        let Some(hotspot) = Ipv4Network::new(gateway, 24) else {
+            return true;
+        };
+        self.dns_servers
+            .iter()
+            .chain(self.domain_controllers.iter())
+            .chain(self.internet_dns.iter())
+            .any(|&address| hotspot.contains(address))
+            || self
+                .protected_networks
+                .iter()
+                .any(|network| network.overlaps(hotspot))
+            || self
+                .approved_resources
+                .iter()
+                .any(|resource| resource.network.overlaps(hotspot))
     }
 
     /// Validate settings against the hotspot gateway/subnet. Corporate
@@ -815,6 +848,32 @@ mod tests {
                 .validate_for_gateway(Ipv4Addr::new(192, 168, 213, 1))
                 .is_err()
         );
+    }
+
+    #[test]
+    fn overlap_helpers_distinguish_overlap_from_other_validation_errors() {
+        let gw = Ipv4Addr::new(192, 168, 213, 1);
+        let mut config = sample();
+        assert!(!config.has_internal_overlap());
+        assert!(!config.has_gateway_overlap(gw));
+
+        // Non-overlap validation failure must not report overlap.
+        config.domain = "invalid".into();
+        assert!(config.validate().is_err());
+        assert!(!config.has_internal_overlap());
+        assert!(!config.has_gateway_overlap(gw));
+
+        config = sample();
+        config.internet_dns = vec![Ipv4Addr::new(10, 10, 0, 10)];
+        assert!(config.has_internal_overlap());
+        assert!(!config.has_gateway_overlap(gw));
+
+        config = sample();
+        config
+            .approved_resources
+            .push("192.168.213.0/24".parse().unwrap());
+        assert!(!config.has_internal_overlap());
+        assert!(config.has_gateway_overlap(gw));
     }
 
     #[test]

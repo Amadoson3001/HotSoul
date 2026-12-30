@@ -187,8 +187,9 @@ pub fn check(
     enforced: bool,
     counts: (usize, usize, usize),
 ) -> CorporateDiagnosticReport {
-    let config_valid = config.validate().is_ok()
-        && gateway.is_none_or(|gateway| config.validate_for_gateway(gateway).is_ok());
+    let effective_gateway = gateway.unwrap_or(hotsoul_core::gateway::GW);
+    let config_valid =
+        config.validate().is_ok() && config.validate_for_gateway(effective_gateway).is_ok();
     let upstream_ready = source.index != 0
         && adapter::sources().into_iter().any(|live| {
             live.id == source.id && live.ipv4 == source.ipv4 && live.index == source.index
@@ -204,12 +205,12 @@ pub fn check(
                 .map(|listeners| {
                     listeners
                         .iter()
-                        .any(|ip| ip.is_unspecified() || gateway == Some(*ip))
+                        .any(|ip| ip.is_unspecified() || *ip == effective_gateway)
                 })
                 .unwrap_or(false)
         });
-    let overlapping_subnets = config.validate().is_err()
-        || gateway.is_some_and(|gateway| config.validate_for_gateway(gateway).is_err());
+    let overlapping_subnets =
+        config.has_internal_overlap() || config.has_gateway_overlap(effective_gateway);
     let (corporate_dns_reachable, domain_discovery, dns_error) = if config_valid && upstream_ready {
         dns_check(&config.dns_servers, uplink, &config.domain)
     } else {

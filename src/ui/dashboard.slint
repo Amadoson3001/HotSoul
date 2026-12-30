@@ -223,13 +223,17 @@ component PowerSwitch inherits Rectangle {
 }
 component MiniToggle inherits Rectangle {
     in-out property <bool> on;
+    in property <bool> disabled: false;
     callback requested();
     accessible-role: button;
     accessible-label: "Keep band until exit";
-    accessible-action-default => { root.requested(); }
+    accessible-enabled: !root.disabled;
+    accessible-action-default => { if !root.disabled { root.requested(); } }
+    opacity: root.disabled ? 0.65 : 1;
     keyboard := FocusScope {
+        enabled: !root.disabled;
         key-pressed(event) => {
-            if event.text == Key.Return || event.text == " " { root.requested(); return accept; }
+            if !root.disabled && (event.text == Key.Return || event.text == " ") { root.requested(); return accept; }
             return reject;
         }
     }
@@ -251,7 +255,8 @@ component MiniToggle inherits Rectangle {
         animate x { duration: Palette.reduced ? 0ms : 150ms; easing: ease-out; }
     }
     TouchArea {
-        mouse-cursor: pointer;
+        enabled: !root.disabled;
+        mouse-cursor: root.disabled ? default : pointer;
         clicked => { root.requested(); }
     }
 }
@@ -2729,17 +2734,17 @@ export component Dashboard inherits Window {
                             Field { x: 0px; y: root.corp-rpc-y + 18px; width: 156px; height: 30px; value <=> root.corp-rpc-start; }
                             Field { x: 176px; y: root.corp-rpc-y + 18px; width: 156px; height: 30px; value <=> root.corp-rpc-end; }
                             Hint { x: 0px; y: root.corp-toggle-y; height: 20px; font-size: 12px; text: "Block new devices by default"; }
-                            MiniToggle { x: 292px; y: root.corp-toggle-y - 1px; on: root.corp-default-blocked; requested => { root.corp-default-blocked = !root.corp-default-blocked; } }
+                            MiniToggle { accessible-label: "Block new devices by default"; x: 292px; y: root.corp-toggle-y - 1px; on: root.corp-default-blocked; requested => { root.corp-default-blocked = !root.corp-default-blocked; } }
                             Hint { x: 0px; y: root.corp-toggle-y + 26px; height: 20px; font-size: 12px; text: "Allow direct public DNS for corporate devices"; }
-                            MiniToggle { x: 292px; y: root.corp-toggle-y + 25px; on: root.corp-public-dns; requested => { root.corp-public-dns = !root.corp-public-dns; } }
+                            MiniToggle { accessible-label: "Allow direct public DNS for corporate devices"; x: 292px; y: root.corp-toggle-y + 25px; on: root.corp-public-dns; requested => { root.corp-public-dns = !root.corp-public-dns; } }
                             Hint { x: 0px; y: root.corp-toggle-y + 52px; height: 20px; font-size: 12px; text: "Protect internal network addresses"; }
-                            MiniToggle { x: 292px; y: root.corp-toggle-y + 51px; on: root.corp-protect-internal; requested => { root.corp-protect-internal = !root.corp-protect-internal; } }
+                            MiniToggle { accessible-label: "Protect internal network addresses"; x: 292px; y: root.corp-toggle-y + 51px; on: root.corp-protect-internal; disabled: true; }
                             Hint { x: 0px; y: root.corp-toggle-y + 78px; height: 20px; font-size: 12px; text: "Prevent corporate DNS access for guests"; }
-                            MiniToggle { x: 292px; y: root.corp-toggle-y + 77px; on: root.corp-prevent-guest-dns; requested => { root.corp-prevent-guest-dns = !root.corp-prevent-guest-dns; } }
+                            MiniToggle { accessible-label: "Prevent corporate DNS access for guests"; x: 292px; y: root.corp-toggle-y + 77px; on: root.corp-prevent-guest-dns; disabled: true; }
                             Hint { x: 0px; y: root.corp-toggle-y + 104px; height: 20px; font-size: 12px; text: "Stop forwarding if enforcement fails"; }
-                            MiniToggle { x: 292px; y: root.corp-toggle-y + 103px; on: root.corp-stop-on-failure; requested => { root.corp-stop-on-failure = !root.corp-stop-on-failure; } }
+                            MiniToggle { accessible-label: "Stop forwarding if enforcement fails"; x: 292px; y: root.corp-toggle-y + 103px; on: root.corp-stop-on-failure; disabled: true; }
                             Hint { x: 0px; y: root.corp-toggle-y + 130px; height: 20px; font-size: 12px; text: "Use Cloudflare WARP for internet traffic"; }
-                            MiniToggle { x: 292px; y: root.corp-toggle-y + 129px; on: root.corp-warp-internet; requested => { root.corp-warp-internet = !root.corp-warp-internet; } }
+                            MiniToggle { accessible-label: "Use Cloudflare WARP for internet traffic"; x: 292px; y: root.corp-toggle-y + 129px; on: root.corp-warp-internet; requested => { root.corp-warp-internet = !root.corp-warp-internet; } }
                             Hint { x: 0px; y: root.corp-toggle-y + 158px; width: 332px; height: 36px; font-size: 11px; wrap: word-wrap; text: root.corp-warp-internet ? "AD and corporate DNS stay on the selected adapter. Internet access pauses if WARP disconnects." : "Corporate access is limited to approved DNS, domain controllers and resources. New devices never receive corporate access by default."; }
                         }
                         ScrollThumb {
