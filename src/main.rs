@@ -1026,20 +1026,61 @@ fn run() -> Result<(), slint::PlatformError> {
     let corporate_state = ui.as_weak();
     ui.on_save_corporate(move || {
         let Some(u) = corporate_state.upgrade() else {
-            return;
+            return false;
         };
         if u.get_sharing() || u.get_busy() {
             u.set_corp_status("Turn off sharing to change corporate settings.".into());
-            return;
+            return false;
         }
         match corporate_from_ui(&u) {
-            Ok(config) => match config.save() {
-                Ok(()) => u.set_corp_status(
-                    "Corporate settings saved. Review and Save is required before starting.".into(),
-                ),
-                Err(error) => u.set_corp_status(error.into()),
-            },
-            Err(error) => u.set_corp_status(error.into()),
+            Ok(config) => {
+                if checking {
+                    u.set_corp_dirty(false);
+                    u.set_corp_status("Corporate settings validated.".into());
+                    return true;
+                }
+                match config.save() {
+                    Ok(()) => {
+                        u.set_corp_dirty(false);
+                        u.set_corp_status("Corporate settings saved.".into());
+                        true
+                    }
+                    Err(error) => {
+                        u.set_corp_status(error.into());
+                        false
+                    }
+                }
+            }
+            Err(error) => {
+                u.set_corp_status(error.into());
+                false
+            }
+        }
+    });
+    let reload_state = ui.as_weak();
+    ui.on_reload_corporate(move || {
+        if checking {
+            return;
+        }
+        let Some(u) = reload_state.upgrade() else {
+            return;
+        };
+        match hotsoul_core::corporate::CorporateConfig::load() {
+            Ok(config) => {
+                set_corporate_fields(&u, &config);
+                u.set_corp_dirty(false);
+            }
+            Err(_) if !hotsoul_core::corporate::CorporateConfig::path().exists() => {
+                let mut defaults = hotsoul_core::corporate::CorporateConfig::default();
+                if let Ok(ip) = u.get_dns().trim().parse::<std::net::Ipv4Addr>()
+                    && hotsoul_core::corporate::config::is_public_unicast(ip)
+                {
+                    defaults.internet_dns = vec![ip];
+                }
+                set_corporate_fields(&u, &defaults);
+                u.set_corp_dirty(false);
+            }
+            Err(_) => {}
         }
     });
     #[cfg(windows)]
@@ -1132,6 +1173,7 @@ fn run() -> Result<(), slint::PlatformError> {
                         .join(", ")
                         .into(),
                 );
+                u.set_corp_dirty(true);
                 u.set_corp_status(
                     format!(
                         "Suggested from adapter. Discovered {} domain controller(s) via SRV; review before saving.",
@@ -1140,11 +1182,13 @@ fn run() -> Result<(), slint::PlatformError> {
                     .into(),
                 );
             } else if !domain.is_empty() && !dns.is_empty() {
+                u.set_corp_dirty(true);
                 u.set_corp_status(
                     "Suggested from adapter. SRV discovery found no domain controllers; enter them manually."
                         .into(),
                 );
             } else {
+                u.set_corp_dirty(true);
                 u.set_corp_status(
                     "Suggested from adapter. Review fields, domain controllers and internet DNS before saving."
                         .into(),
@@ -1939,6 +1983,15 @@ fn run() -> Result<(), slint::PlatformError> {
                     u.set_network_settings(true);
                     click(&u, 680., 321.);
                     assert!(u.get_draft_corporate() && u.get_draft_custom());
+                    // A refresh must preserve split routing. Reselecting Ethernet
+                    // explicitly chooses direct internet, even on the same NIC.
+                    u.set_corp_warp_internet(true);
+                    set_sources(&u, sample_sources(), "CloudflareWARP");
+                    assert!(u.get_corp_warp_internet());
+                    click(&u, 563., 226.);
+                    click(&u, 563., 406.);
+                    assert_eq!(u.get_draft_choice().as_str(), "Ethernet");
+                    assert!(!u.get_corp_warp_internet() && u.get_corp_dirty());
                     u.set_corp_domain("corp.example.com".into());
                     u.set_corp_dns_list(ModelRc::new(VecModel::from(vec![
                         SharedString::from("10.10.0.10"),
@@ -1962,6 +2015,7 @@ fn run() -> Result<(), slint::PlatformError> {
                     snapshot(&u, "corporate-settings-error.png");
                     u.invoke_commit_network();
                     assert!(u.get_corporate() && u.get_custom());
+                    assert!(!corporate_from_ui(&u).unwrap().warp_internet);
                     u.set_clients(slint::ModelRc::from(
                         &[
                             Client {

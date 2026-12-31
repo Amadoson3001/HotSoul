@@ -3,6 +3,7 @@ mod automation;
 pub(crate) mod corporate_diag;
 mod dhcp;
 mod direct;
+mod ethernet;
 pub(crate) mod network;
 pub(crate) mod policies;
 mod port;

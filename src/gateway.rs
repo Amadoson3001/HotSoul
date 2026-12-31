@@ -203,6 +203,10 @@ fn uses_warp(config: &CorporateConfig, dst: Ip, relay_dns: bool, access: Corpora
             .any(|r| r.network.contains(dst))
 }
 
+fn is_egress_blocked_error(err: &io::Error) -> bool {
+    err.kind() == io::ErrorKind::PermissionDenied || err.raw_os_error() == Some(10013)
+}
+
 impl Uplink {
     /// Bind both the source IP and the Windows egress interface before use.
     pub fn bound_socket(&self, kind: Type) -> io::Result<Socket> {
@@ -639,6 +643,8 @@ pub struct Gateway {
     tcp_streak: u8,
     frames: Vec<Vec<u8>>,
     neighbor_requests: Vec<(Mac, Ip)>,
+    egress_blocked: bool,
+    last_public_success: Option<Instant>,
     test_allow_loopback: bool,
     #[cfg(windows)]
     poll_fds: Vec<windows_sys::Win32::Networking::WinSock::WSAPOLLFD>,
@@ -727,6 +733,8 @@ impl Gateway {
             tcp_streak: 0,
             frames: vec![],
             neighbor_requests: vec![],
+            egress_blocked: false,
+            last_public_success: None,
             test_allow_loopback: false,
             #[cfg(windows)]
             poll_fds: vec![],
@@ -998,6 +1006,16 @@ impl Gateway {
     pub fn offline(&self) -> bool {
         self.wan.ip.is_unspecified()
     }
+    pub fn egress_blocked(&self) -> bool {
+        self.egress_blocked
+    }
+    /// A background check must never override newer successful client traffic.
+    /// This is diagnostic only. Client connections are always free to retry.
+    pub fn record_egress_check(&mut self, wan: Uplink, started: Instant, blocked: bool) {
+        if self.wan == wan && self.last_public_success.is_none_or(|time| time < started) {
+            self.egress_blocked = blocked;
+        }
+    }
     /// Drop only tunnel flows when WARP changes. Existing AD sessions stay on the primary adapter.
     pub fn set_warp(&mut self, next: Option<Uplink>) {
         if self.warp == next {
@@ -1013,6 +1031,7 @@ impl Gateway {
             });
         }
         self.warp = next;
+        self.egress_blocked = false;
     }
     pub fn warp_status(&self) -> Option<bool> {
         self.corporate
@@ -1025,6 +1044,8 @@ impl Gateway {
             return;
         }
         self.wan = wan;
+        self.egress_blocked = false;
+        self.last_public_success = None;
         self.udp.clear();
         for (_, stream) in self.tcp.drain() {
             self.set.remove(stream.handle);
@@ -1358,7 +1379,9 @@ impl Gateway {
             return;
         }
         c.window_rx += b.len() as u64;
-        // Destination policy has already run. A missing tunnel is never permission to use Ethernet.
+        // Destination policy has already run. Only Corporate NAT with
+        // `warp_internet` enabled uses the secondary WARP tunnel, and a
+        // missing tunnel is never permission to fall back to Ethernet.
         let via_warp = corporate
             .as_ref()
             .is_some_and(|cfg| uses_warp(cfg, dst, relay_dns, access));
@@ -1374,11 +1397,9 @@ impl Gateway {
         if let Some(u) = udp {
             let Some(k) = flow_key else { return };
             let resolvers = dns_resolvers.unwrap_or_else(|| vec![dst]);
-            let stale = relay_dns
-                && self
-                    .udp
-                    .get(&k)
-                    .is_some_and(|flow| !resolvers.contains(&flow.resolver));
+            let stale = self.udp.get(&k).is_some_and(|flow| {
+                flow.uplink != uplink || (relay_dns && !resolvers.contains(&flow.resolver))
+            });
             if stale {
                 self.udp.remove(&k);
             }
@@ -1421,30 +1442,46 @@ impl Gateway {
                     let Ok(s) = uplink.socket(Type::DGRAM) else {
                         continue;
                     };
-                    if s.connect(&target.into()).is_err() {
+                    if let Err(err) = s.connect(&target.into()) {
+                        if !via_warp
+                            && crate::corporate::config::is_public_unicast(*resolver)
+                            && is_egress_blocked_error(&err)
+                        {
+                            self.egress_blocked = true;
+                        }
                         continue;
                     }
                     let sock: UdpSocket = s.into();
-                    if sock.send(u.payload()).is_ok() {
-                        self.stats.udp_sent += 1;
-                        let retry = if relay_dns && index + 1 < resolvers.len() {
-                            Some(UdpRetry {
-                                payload: u.payload().to_vec(),
-                                resolvers: resolvers[index + 1..].to_vec(),
-                                next: 0,
-                                next_at: now + Duration::from_millis(700),
-                            })
-                        } else {
-                            None
-                        };
-                        created = Some(UdpFlow {
-                            uplink,
-                            socket: sock,
-                            resolver: *resolver,
-                            last: now,
-                            retry,
-                        });
-                        break;
+                    match sock.send(u.payload()) {
+                        Ok(_) => {
+                            self.stats.udp_sent += 1;
+                            let retry = if relay_dns && index + 1 < resolvers.len() {
+                                Some(UdpRetry {
+                                    payload: u.payload().to_vec(),
+                                    resolvers: resolvers[index + 1..].to_vec(),
+                                    next: 0,
+                                    next_at: now + Duration::from_millis(700),
+                                })
+                            } else {
+                                None
+                            };
+                            created = Some(UdpFlow {
+                                uplink,
+                                socket: sock,
+                                resolver: *resolver,
+                                last: now,
+                                retry,
+                            });
+                            break;
+                        }
+                        Err(err) => {
+                            if !via_warp
+                                && crate::corporate::config::is_public_unicast(*resolver)
+                                && is_egress_blocked_error(&err)
+                            {
+                                self.egress_blocked = true;
+                            }
+                        }
                     }
                 }
                 if let Some(flow) = created {
@@ -1481,6 +1518,10 @@ impl Gateway {
                     };
                     match s.connect(&target.into()) {
                         Ok(()) => {
+                            if !via_warp && crate::corporate::config::is_public_unicast(resolver) {
+                                self.egress_blocked = false;
+                                self.last_public_success = Some(now);
+                            }
                             wan = Some(s);
                             break;
                         }
@@ -1488,7 +1529,15 @@ impl Gateway {
                             wan = Some(s);
                             break;
                         }
-                        Err(_) => continue,
+                        Err(e) => {
+                            if !via_warp
+                                && crate::corporate::config::is_public_unicast(resolver)
+                                && is_egress_blocked_error(&e)
+                            {
+                                self.egress_blocked = true;
+                            }
+                            continue;
+                        }
                     }
                 }
                 let Some(s) = wan else { return };
@@ -1633,15 +1682,17 @@ impl Gateway {
         };
         #[cfg(windows)]
         let mut poll_idx = 0usize;
-        self.tcp.retain(|_, v| {
+        let mut wan_public_succeeded = false;
+        let mut wan_public_blocked = false;
+        self.tcp.retain(|k, v| {
             #[cfg(windows)]
             let revents = if !v.connected {
                 match batch_poll {
                     Some(0) => Some(0),
                     Some(_) => {
-                        let rv = self.poll_fds[poll_idx].revents;
+                        let rv = self.poll_fds.get(poll_idx).map(|fd| fd.revents);
                         poll_idx += 1;
-                        Some(rv)
+                        rv
                     }
                     None => None,
                 }
@@ -1653,21 +1704,40 @@ impl Gateway {
                 self.set.remove(v.handle);
                 return false;
             }
-            if v.pump(
+            let was_connected = v.connected;
+            if let Err(err) = v.pump(
                 s,
                 &mut self.stats,
                 #[cfg(windows)]
                 revents,
-            )
-            .is_err()
-            {
+            ) {
+                if !was_connected
+                    && !v.via_warp
+                    && crate::corporate::config::is_public_unicast(*k.destination.ip())
+                    && is_egress_blocked_error(&err)
+                {
+                    wan_public_blocked = true;
+                }
                 self.stats.tcp_errors += 1;
                 s.abort();
                 self.set.remove(v.handle);
                 return false;
             }
+            if !was_connected
+                && v.connected
+                && !v.via_warp
+                && crate::corporate::config::is_public_unicast(*k.destination.ip())
+            {
+                wan_public_succeeded = true;
+            }
             true
         });
+        if wan_public_succeeded {
+            self.egress_blocked = false;
+            self.last_public_success = Some(now);
+        } else if wan_public_blocked {
+            self.egress_blocked = true;
+        }
         // smoltcp emits at most one segment per socket per egress pass.
         // Drain the ready window without waiting for another ACK or timer tick.
         let time = Tick::from_millis(now.saturating_duration_since(self.start).as_millis() as i64);
@@ -1726,6 +1796,12 @@ impl Gateway {
                     };
                     if n <= 1472 {
                         self.stats.udp_replies += 1;
+                        if flow.uplink == self.wan
+                            && crate::corporate::config::is_public_unicast(flow.resolver)
+                        {
+                            self.egress_blocked = false;
+                            self.last_public_success = Some(now);
+                        }
                         flow.last = now;
                         flow.retry = None;
                         self.last_udp_reply = Some(now);
@@ -2302,6 +2378,60 @@ mod tests {
         let frame = udp_frame(IP, 44000, web, 443, b"");
         g.input(&frame);
         assert!(g.udp.is_empty());
+    }
+
+    #[test]
+    fn stale_ethernet_checks_cannot_override_clients_or_a_new_uplink() {
+        let mut g = router();
+        let wan = g.wan;
+        let start = Instant::now();
+        g.record_egress_check(wan, start, true);
+        assert!(g.egress_blocked());
+        g.record_egress_check(wan, start, false);
+        assert!(!g.egress_blocked());
+        g.last_public_success = Some(start);
+        g.record_egress_check(wan, start, true);
+        assert!(!g.egress_blocked());
+        g.set_uplink(Uplink {
+            index: wan.index + 1,
+            ..wan
+        });
+        g.record_egress_check(wan, start, true);
+        assert!(!g.egress_blocked());
+    }
+
+    #[test]
+    fn egress_blocked_error_detects_wsaeacces_and_permission_denied() {
+        assert!(is_egress_blocked_error(&io::Error::from_raw_os_error(
+            10013
+        )));
+        assert!(is_egress_blocked_error(&io::Error::from(
+            io::ErrorKind::PermissionDenied
+        )));
+        assert!(!is_egress_blocked_error(&io::Error::from(
+            io::ErrorKind::TimedOut
+        )));
+    }
+
+    #[test]
+    fn standard_router_mode_never_diverts_traffic_to_warp() {
+        let mut g = router();
+        let echo = UdpSocket::bind((Ip::LOCALHOST, 0)).unwrap();
+        let port = echo.local_addr().unwrap().port();
+        assert_eq!(g.warp_status(), None);
+        // Even if a WARP uplink were set on a non-corporate gateway, standard
+        // router mode must keep all traffic on the selected `wan` adapter and
+        // never advertise WARP split-tunnel status.
+        g.set_warp(Some(Uplink {
+            ip: Ip::new(172, 16, 0, 2),
+            index: 99,
+        }));
+        assert_eq!(g.warp_status(), None);
+        let frame = udp_frame(IP, 44100, Ip::LOCALHOST, port, b"direct");
+        g.input(&frame);
+        assert_eq!(g.stats.udp_sent, 1);
+        let flow = g.udp.values().next().expect("UDP flow created");
+        assert_eq!(flow.uplink, g.wan);
     }
 
     fn dns_query(name: &str) -> Vec<u8> {

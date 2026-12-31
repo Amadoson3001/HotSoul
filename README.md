@@ -130,7 +130,11 @@ The Active Directory service matrix for Corporate devices is DNS 53 TCP/UDP, Ker
 
 ### Files and diagnostics
 
-If Ethernet reaches AD but public sites work only through Cloudflare WARP, connect WARP, leave Ethernet selected, and enable **Use Cloudflare WARP for internet traffic** in Corporate NAT settings. Save before starting the hotspot. This option defaults to off. It requires one active WARP adapter separate from the selected corporate adapter.
+For direct internet, choose **Ethernet** in **Network → Settings** and save. Choosing the same Ethernet adapter again also clears HotSoul’s **Use Cloudflare WARP for internet traffic** option. Opening settings, refreshing adapters or restarting HotSoul preserves a previously saved split. The **Direct** label means that the HotSoul router binds internet and DNS connections to Ethernet. Windows ICS uses Windows-managed routing.
+
+When WARP is present or changes, the router checks direct Ethernet access with TCP connections to 1.1.1.1 and 8.8.8.8 on port 443. It sends no application data. If Windows denies access, HotSoul retries about every 15 seconds and continues accepting new connections on Ethernet. It does not modify WARP, switch to the tunnel or change PC routes. Direct internet requires Windows to permit those connections.
+
+If Ethernet reaches AD but public sites work only through Cloudflare WARP, connect WARP, select Ethernet, then enable **Use Cloudflare WARP for internet traffic** in Corporate NAT settings. Save before starting the hotspot. This option defaults to off. It requires one active WARP adapter separate from the selected corporate adapter.
 
 HotSoul keeps corporate DNS, domain controllers, protected networks and approved resources on the selected adapter. Permitted public TCP and UDP traffic and guest DNS use WARP. If the tunnel disappears, internet traffic pauses until the same adapter returns. The **WARP on** indicator reports adapter availability only. Device permissions still apply.
 

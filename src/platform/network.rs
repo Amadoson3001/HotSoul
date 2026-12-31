@@ -290,6 +290,8 @@ pub struct Snapshot {
     pub saved_devices: Vec<OfflineRule>,
     pub corporate_rules_rejected: bool,
     pub route_warning: bool,
+    pub egress_blocked: bool,
+    pub direct_ethernet: bool,
 }
 pub struct Engine {
     manager: Manager,
@@ -551,6 +553,7 @@ impl Engine {
             .as_ref()
             .and_then(|d| d.server.as_ref())
             .is_some_and(|s| s.route_warning());
+        let egress_blocked = server.is_some_and(|s| s.egress_blocked());
         Ok(Snapshot {
             lan,
             dhcp: if !on {
@@ -578,6 +581,8 @@ impl Engine {
             saved_devices,
             corporate_rules_rejected,
             route_warning,
+            egress_blocked,
+            direct_ethernet: server.is_some_and(|s| s.direct_ethernet),
         })
     }
     pub fn apply(&mut self, cmd: Command) -> Result<()> {
@@ -1267,14 +1272,15 @@ pub fn bind(
                 args.push_str(" --mobile");
             }
             if u.get_choice() != "Automatic" {
-                let Some(source) = super::adapter::sources()
+                if let Some(source) = super::adapter::sources()
                     .into_iter()
                     .find(|a| a.name == u.get_choice().as_str())
-                else {
+                {
+                    args.push_str(&format!(" --source-id={:?}", source.id));
+                } else if start {
                     u.set_note("Selected adapter disconnected.".into());
                     return;
-                };
-                args.push_str(&format!(" --source-id={:?}", source.id));
+                }
             }
             if u.get_custom() || u.get_corporate() {
                 let win_dhcp = u.get_windows_dhcp() && !u.get_corporate();
@@ -1443,8 +1449,8 @@ pub fn bind(
             }
             return;
         }
-        let win_dhcp = u.get_windows_dhcp();
-        let pool = if u.get_custom() {
+        let win_dhcp = u.get_windows_dhcp() && !u.get_corporate();
+        let pool = if u.get_custom() || u.get_corporate() {
             let parsed = if win_dhcp {
                 super::dhcp::Pool::parse("100", "180", "12", &u.get_dns())
             } else {
@@ -1540,8 +1546,8 @@ pub fn bind(
                     && !source_missing)
         })
         .then(|| {
-            let win_dhcp = ui.get_windows_dhcp();
-            let pool = if ui.get_custom() {
+            let win_dhcp = ui.get_windows_dhcp() && !ui.get_corporate();
+            let pool = if ui.get_custom() || ui.get_corporate() {
                 Some(if win_dhcp {
                     super::dhcp::Pool::parse("100", "180", "12", &ui.get_dns()).ok()?
                 } else {
@@ -1631,6 +1637,7 @@ pub fn bind(
             saved_devices: Vec<OfflineRule>,
             corp_rules_rejected: bool,
             route_warning: bool,
+            egress_blocked: bool,
         }
         let mut last_ui: Option<LastUiState> = None;
         let mut session_log = std::env::args()
@@ -1830,11 +1837,14 @@ pub fn bind(
                         .unwrap_or_default(),
                     corp_rules_rejected: last_ui.as_ref().is_some_and(|u| u.corp_rules_rejected),
                     route_warning: last_ui.as_ref().is_some_and(|u| u.route_warning),
+                    egress_blocked: false,
                 }
             } else if let Some(s) = &state {
                 LastUiState {
                     health: if !s.on {
                         "Idle"
+                    } else if s.egress_blocked {
+                        "Internet blocked"
                     } else if s.details == "Waiting for internet source" {
                         let vpn =
                             super::adapter::SourceKind::detect(&s.source, "", 6, false).is_vpn();
@@ -1868,6 +1878,7 @@ pub fn bind(
                     saved_devices: s.saved_devices.clone(),
                     corp_rules_rejected: s.corporate_rules_rejected,
                     route_warning: s.route_warning,
+                    egress_blocked: s.egress_blocked,
                 }
             } else {
                 LastUiState {
@@ -1897,6 +1908,7 @@ pub fn bind(
                         .unwrap_or_default(),
                     corp_rules_rejected: last_ui.as_ref().is_some_and(|u| u.corp_rules_rejected),
                     route_warning: last_ui.as_ref().is_some_and(|u| u.route_warning),
+                    egress_blocked: false,
                 }
             };
             let ui_differs = last_ui.as_ref() != Some(&next_ui);
@@ -2039,7 +2051,18 @@ pub fn bind(
                 });
                 let ok = problem.is_none();
                 let has_state = state.is_some();
-                let set_note_status = action || push_sharing || push_ready || first_tick;
+                let push_egress = prev.is_none_or(|u| u.egress_blocked != next_ui.egress_blocked);
+                let egress_blocked_note = if next_ui.egress_blocked && next_ui.sharing {
+                    Some(if state.as_ref().is_some_and(|s| s.direct_ethernet) {
+                        "Windows blocked direct Ethernet. Retrying automatically."
+                    } else {
+                        "Windows blocked internet access on this adapter."
+                    })
+                } else {
+                    None
+                };
+                let set_note_status =
+                    action || push_sharing || push_ready || first_tick || push_egress;
 
                 last_ui = Some(next_ui);
                 if weak
@@ -2079,7 +2102,9 @@ pub fn bind(
                                 ui.set_window_active(true);
                             }
                         } else if set_note_status {
-                            let msg = if saved_band.is_some() && ok {
+                            let msg = if let Some(warning) = egress_blocked_note {
+                                warning
+                            } else if saved_band.is_some() && ok {
                                 "Settings saved"
                             } else if corporate_test_action && ok {
                                 "Corporate test complete"

@@ -587,6 +587,16 @@ pub struct RouteCheck {
 }
 
 impl RouteCheck {
+    /// A PC using WARP and a hotspot pinned to Ethernet intentionally have
+    /// different default paths. The Ethernet route must still be usable.
+    pub fn warning_for(self, ethernet_with_warp: bool) -> bool {
+        if ethernet_with_warp {
+            !self.selected_route_valid
+        } else {
+            self.warning()
+        }
+    }
+
     pub fn warning(self) -> bool {
         !self.selected_route_valid || !self.primary_route_match || self.overlapping_paths
     }
@@ -1106,6 +1116,14 @@ fn suggested_dns_ignores_loopback_and_separates_corporate_resolvers() {
 
 #[test]
 fn route_check_warns_on_invalid_or_overlapping_paths() {
+    let split = RouteCheck {
+        selected_route_valid: true,
+        primary_route_match: false,
+        overlapping_paths: true,
+    };
+    assert!(!split.warning_for(true));
+    assert!(split.warning_for(false));
+    assert!(RouteCheck::default().warning_for(true));
     assert!(
         !RouteCheck {
             selected_route_valid: true,

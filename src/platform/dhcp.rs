@@ -232,6 +232,7 @@ pub struct ServerOptions {
     pub corporate: Option<CorporateConfig>,
 }
 pub struct Server {
+    pub direct_ethernet: bool,
     source_name: Arc<Mutex<String>>,
     status: std::sync::mpsc::Receiver<std::result::Result<(), String>>,
     _gateway: Option<LocalGateway>,
@@ -444,9 +445,19 @@ impl Server {
             index: src.index,
         };
         let target_guid = src.id;
-        // WARP can use specific routes without owning the Windows default route.
-        // Bind its identity once, then track address changes only for that GUID.
-        let warp = if corporate.as_ref().is_some_and(|cfg| cfg.warp_internet) {
+        // Only Corporate NAT with `warp_internet` enabled binds a secondary
+        // WARP tunnel alongside the selected corporate adapter. Standard router
+        // mode always forwards strictly through the selected upstream adapter.
+        let warp_required = corporate.as_ref().is_some_and(|cfg| cfg.warp_internet);
+        let direct_ethernet =
+            !auto_uplink && !warp_required && src.kind == adapter::SourceKind::Ethernet;
+        let warp = if warp_required {
+            if src.kind == adapter::SourceKind::Warp {
+                return Err(
+                    "Select your corporate adapter (not Cloudflare WARP) when WARP internet is enabled."
+                        .into(),
+                );
+            }
             let mut tunnels = adapter::sources().into_iter().filter(|s| {
                 s.kind == adapter::SourceKind::Warp && s.id != target_guid && s.index != index
             });
@@ -565,10 +576,6 @@ impl Server {
                 router
                     .configure_corporate(config.clone())
                     .map_err(|e| -> Box<dyn std::error::Error> { e.into() })?;
-                router.set_warp(warp.as_ref().map(|s| Uplink {
-                    ip: s.ipv4,
-                    index: s.index,
-                }));
                 // Missing or corrupted corporate rules never grant access.
                 match super::policies::CorporateRules::load(&config.domain) {
                     Ok(rules) => {
@@ -582,6 +589,10 @@ impl Server {
                     ),
                 }
             }
+            router.set_warp(warp.as_ref().map(|s| Uplink {
+                ip: s.ipv4,
+                index: s.index,
+            }));
             if windows_dhcp {
                 router.use_windows_dhcp();
             }
@@ -611,11 +622,21 @@ impl Server {
         let corporate_domain = corporate.as_ref().map(|config| config.domain.clone());
         let is_corporate = corporate.is_some();
         let route_warning = Arc::new(AtomicBool::new(
-            adapter::verify_uplink_route(src.index, src.ipv4).warning(),
+            warp.is_none() && {
+                let warp_present = direct_ethernet
+                    && adapter::sources()
+                        .iter()
+                        .any(|s| s.kind == adapter::SourceKind::Warp);
+                adapter::verify_uplink_route(src.index, src.ipv4).warning_for(warp_present)
+            },
         ));
         if route_warning.load(Ordering::Acquire) {
             crate::diagnostics::append_log(
-                "corporate.log",
+                if is_corporate {
+                    "corporate.log"
+                } else {
+                    "router.log"
+                },
                 "startup route warning: multiple or unverified upstream routing paths",
             );
         }
@@ -685,6 +706,7 @@ impl Server {
                 let mut packets = Vec::with_capacity(32);
                 let mut recovered = None;
                 let mut current_wan = wan;
+                let mut ethernet = super::ethernet::EthernetCheck::default();
                 let mut logged_adapter_loss = false;
                 let mut logged_route_warning = worker_route_warning.load(Ordering::Acquire);
                 while active.load(Ordering::Acquire) {
@@ -703,12 +725,18 @@ impl Server {
                         }
                         let mut ips = adapter::addresses();
                         // Explicit sources stay pinned to the original adapter GUID.
+                        let sources = if auto_uplink {
+                            Vec::new()
+                        } else {
+                            adapter::sources()
+                        };
                         let candidate = if auto_uplink {
                             adapter::best_source(index)
                         } else {
-                            adapter::sources()
-                                .into_iter()
+                            sources
+                                .iter()
                                 .find(|s| s.index != index && s.id == target_guid)
+                                .cloned()
                         };
                         let candidate = candidate.filter(|s| {
                             eligible_uplink(
@@ -753,23 +781,32 @@ impl Server {
                         };
                         if current_wan.ip != next.ip || current_wan.index != next.index {
                             current_wan = next;
-                            router_state.lock().unwrap().set_uplink(next);
+                            router_state
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .set_uplink(next);
                         }
-                        if let Some(pinned) = &warp {
-                            let tunnel = adapter::sources()
-                                .into_iter()
-                                .find(|s| {
-                                    s.id == pinned.id
-                                        && s.kind == adapter::SourceKind::Warp
-                                        && s.index != index
-                                        && s.index != next.index
-                                })
-                                .map(|s| Uplink {
-                                    ip: s.ipv4,
-                                    index: s.index,
-                                });
-                            router_state.lock().unwrap().set_warp(tunnel);
+                        let active_warp = sources
+                            .iter()
+                            .find(|s| {
+                                s.kind == adapter::SourceKind::Warp
+                                    && s.index != index
+                                    && s.index != next.index
+                                    && warp.as_ref().is_none_or(|pinned| s.id == pinned.id)
+                            })
+                            .map(|s| Uplink {
+                                ip: s.ipv4,
+                                index: s.index,
+                            });
+                        if direct_ethernet {
+                            ethernet.poll(now, next, active_warp, &router_state);
                         }
+                        // Observing a tunnel for rechecks never makes it a forwarding path.
+                        let tunnel = active_warp.filter(|_| warp_required);
+                        router_state
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .set_warp(tunnel);
                         let online = !next.ip.is_unspecified() && next.index != 0;
                         if !online && !logged_adapter_loss {
                             logged_adapter_loss = true;
@@ -792,8 +829,10 @@ impl Server {
                                 "upstream adapter restored",
                             );
                         }
-                        let route_warn =
-                            online && adapter::verify_uplink_route(next.index, next.ip).warning();
+                        let route_warn = online
+                            && tunnel.is_none()
+                            && adapter::verify_uplink_route(next.index, next.ip)
+                                .warning_for(direct_ethernet && active_warp.is_some());
                         if route_warn != logged_route_warning {
                             logged_route_warning = route_warn;
                             crate::diagnostics::append_log(
@@ -898,6 +937,7 @@ impl Server {
             active.store(false, Ordering::Release);
         });
         let server = Self {
+            direct_ethernet,
             status: rx,
             source_name,
             _gateway: gateway_address,
@@ -917,10 +957,16 @@ impl Server {
         Ok((server, initial_name))
     }
     pub fn stats(&self) -> hotsoul_core::gateway::Stats {
-        self.g.lock().unwrap().stats
+        self.g.lock().unwrap_or_else(|e| e.into_inner()).stats
     }
     pub fn offline(&self) -> bool {
-        self.g.lock().unwrap().offline()
+        self.g.lock().unwrap_or_else(|e| e.into_inner()).offline()
+    }
+    pub fn egress_blocked(&self) -> bool {
+        self.g
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .egress_blocked()
     }
     pub fn source_name(&self) -> String {
         self.source_name

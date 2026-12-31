@@ -649,7 +649,8 @@ export component Dashboard inherits Window {
     callback forget-offline();
     callback forget-device(string);
     callback test-corporate();
-    callback save-corporate();
+    callback save-corporate() -> bool;
+    callback reload-corporate();
     callback suggest-corporate(string);
     callback corp-dns-add();
     callback corp-dns-remove(int);
@@ -661,6 +662,7 @@ export component Dashboard inherits Window {
     in property <[SavedDevice]> saved-devices;
     in-out property <bool> saved-open;
     in-out property <bool> corporate: false;
+    in-out property <bool> corp-dirty: false;
     in-out property <string> corp-domain;
     in-out property <[string]> corp-dns-list;
     in-out property <string> corp-dcs;
@@ -763,8 +765,13 @@ export component Dashboard inherits Window {
     function choose-source(name: string) {
         if !root.picker-locked && root.source-index(name, root.uplinks) >= 0 {
             root.draft-choice = name;
+            // Only an explicit pick (including reselecting the same NIC) changes
+            // the draft. Refreshing the list must preserve an intentional split.
+            if root.find-uplink(name, root.uplinks).kind == "ethernet" && root.corp-warp-internet {
+                root.corp-warp-internet = false;
+                root.corp-dirty = true;
+            }
             root.picker-open = false;
-
         }
     }
     in-out property <string> choice: "Automatic";
@@ -787,7 +794,9 @@ export component Dashboard inherits Window {
         && root.note != "Sharing enabled"
         && root.note != "Settings saved"
         && root.note != "Reading Windows hotspot…"
-        && root.note != "UI check";
+        && root.note != "UI check"
+        && root.note != "Corporate test complete"
+        && root.note != "Diagnostics copied";
     in-out property <bool> diagnostics;
     in-out property <bool> network-settings: false;
     in-out property <bool> custom: false;
@@ -922,6 +931,9 @@ export component Dashboard inherits Window {
         if next == 1 && root.clients.length > 0 && root.selected == "" {
             root.selected = root.clients[0].mac;
         }
+        if root.page == 3 && next != 3 && root.network-dirty {
+            root.reset-network();
+        }
         if next == 3 {
             if root.page != 3 { root.network-settings = root.unavailable; }
             if root.page != 3 { root.reset-network(); }
@@ -954,6 +966,7 @@ export component Dashboard inherits Window {
     private property <bool> editing-network: root.page == 3 && root.network-settings && !root.sharing && !root.busy;
     private property <bool> network-dirty: root.page == 3 && !root.sharing && (root.draft-choice != root.choice
         || root.draft-custom != root.custom || root.draft-corporate != root.corporate
+        || (root.draft-corporate && root.corp-dirty)
         || (root.draft-custom && (root.draft-first != root.first
         || root.draft-last != root.last || root.draft-hours != root.hours || root.draft-dns != root.dns
         || root.draft-windows-dhcp != root.windows-dhcp)));
@@ -967,6 +980,8 @@ export component Dashboard inherits Window {
         root.draft-last = root.last;
         root.draft-hours = root.hours;
         root.draft-dns = root.dns;
+        root.reload-corporate();
+        root.corp-dirty = false;
         root.update-dhcp();
     }
     function update-dhcp() {
@@ -975,6 +990,9 @@ export component Dashboard inherits Window {
     public function commit-network() {
         root.update-dhcp();
         if !root.editing-network || (root.draft-custom && root.dhcp-error != "") { return; }
+        if root.draft-custom && root.draft-corporate {
+            if !root.save-corporate() { return; }
+        }
         root.choice = root.draft-choice;
         root.custom = root.draft-custom;
         root.corporate = root.draft-custom && root.draft-corporate;
@@ -985,6 +1003,7 @@ export component Dashboard inherits Window {
             root.hours = root.draft-hours;
             root.dns = root.draft-dns;
         }
+        root.corp-dirty = false;
         root.save-prefs();
         root.open(0);
     }
@@ -2242,13 +2261,16 @@ export component Dashboard inherits Window {
                         tapped => {root.refresh-sources();root.retry();}
                     }
                     Hint {
-                        x: 0px; y: 278px; width: 336px; height: 54px;
+                        x: 0px; y: 278px; width: 336px; height: 52px;
                         vertical-alignment: top; wrap: word-wrap;
-                        color: root.has-note-alert || (root.corporate && (root.corp-rules-rejected || root.corp-dns-error != "")) || root.corp-route-warning ? Palette.danger-text : Palette.text-secondary;
+                        color: root.has-note-alert || (root.corporate && (root.corp-rules-rejected || root.corp-dns-error != "")) || root.corp-route-warning ? Palette.danger-text
+                            : root.note == "Corporate test complete" || root.note == "Diagnostics copied" ? Palette.accent-bright
+                            : Palette.text-secondary;
                         text: root.has-note-alert || root.busy ? root.note
+                            : root.note == "Corporate test complete" || root.note == "Diagnostics copied" ? root.note
                             : root.corporate && root.corp-rules-rejected ? "Saved corporate rules were rejected. Devices use Internet-only defaults. Clear or remove offline rules."
-                            : root.corp-route-warning ? "Overlapping upstream routes detected. Sockets stay pinned to the selected adapter; review WARP/VPN routes."
                             : root.corporate && root.corp-dns-error != "" ? "Corporate DNS: " + root.corp-dns-error
+                            : root.corp-route-warning ? "Multiple or unverified routes. HotSoul keeps traffic on the selected adapter."
                             : root.missing ? "Reconnect your internet source or select a different adapter in Settings."
                             : root.custom && !root.npcap ? "Install Npcap (WinPcap API-compatible Mode) to use the HotSoul router."
                             : root.corporate && !root.corp-running ? "Turn on sharing to enforce Corporate NAT. Copied diagnostics omit domain names, addresses and device IDs."
@@ -2258,9 +2280,9 @@ export component Dashboard inherits Window {
                 if !root.network-settings && !root.diagnostics : Rectangle {
                     y: 126px; width: 336px; height: 380px;
                     Label { x: 0px; y: 0px; width: 158px; height: 20px; text: "Internet source"; font-weight: 600; }
-                    Hint { x: 162px; y: 0px; width: 174px; height: 20px; horizontal-alignment: right; text: root.corporate && (!root.sharing || root.direct) ? "Corporate NAT" : root.custom && (!root.sharing || root.direct) ? "HotSoul router" : "Windows ICS"; }
+                    Hint { x: 162px; y: 0px; width: 174px; height: 20px; horizontal-alignment: right; text: root.corporate && (!root.sharing || root.direct) ? (root.corp-warp-internet || root.health == "WARP on" || root.health == "WARP off" ? "Corporate NAT · WARP" : "Corporate NAT") : root.custom && (!root.sharing || root.direct) ? "HotSoul router" : "Windows ICS"; }
                     Rectangle {
-                        y: 32px; width: 336px; height: 108px; background: Palette.well; border-color: Palette.line; border-width: 1px; border-radius: 8px;
+                        y: 32px; width: 336px; height: 108px; background: Palette.well; border-color: Palette.line; border-width: 1px; border-radius: 12px;
                         NetworkRow { y: 6px; caption: "Adapter"; value: root.display-source; }
                         NetworkRow { y: 38px; caption: "IPv4 address"; value: root.missing ? "Disconnected" : root.profile.address; }
                         NetworkRow { y: 70px; caption: "Default gateway"; value: root.profile.gateway; }
@@ -2339,6 +2361,8 @@ export component Dashboard inherits Window {
                                 : root.missing ? "Offline · Reconnect or change source"
                                 : root.profile.address == "" ? "No active IPv4 connection"
                                 : root.selected-source == "Automatic" ? root.display-source + " · " + root.profile.address
+                                : root.draft-custom && root.profile.kind == "ethernet"
+                                ? (root.draft-corporate && root.corp-warp-internet ? "WARP internet · " : "Direct · ") + root.profile.address
                                 : (root.profile.kind == "warp" || root.profile.kind == "vpn" ? "VPN · " : "IPv4 · ") + root.profile.address;
                         }
                         if !root.picker-locked : Image {
@@ -2678,74 +2702,81 @@ export component Dashboard inherits Window {
                             text: root.corp-status;
                         }
                         corp-list := Flickable {
-                            x: 0px; y: 24px; width: 334px; height: parent.height - 64px;
+                            x: 0px; y: 24px; width: 326px; height: parent.height - 64px;
                             content-height: root.corp-content-height;
                             content-width: self.width;
                             Hint { x: 0px; y: 0px; height: 16px; font-size: 12px; text: "Active Directory domain"; }
-                            Field { x: 0px; y: 18px; width: 334px; height: 30px; value <=> root.corp-domain; accepted => { root.save-corporate(); } }
+                            Field { x: 0px; y: 18px; width: 324px; height: 30px; read-only: root.sharing || root.busy; value <=> root.corp-domain; edited => { root.corp-dirty = true; } accepted => { root.save-corporate(); } }
                             Hint { x: 0px; y: 54px; height: 16px; font-size: 12px; text: "Corporate DNS servers"; }
                             ActionButton {
-                                x: 270px; y: 48px; width: 64px; height: 26px; plain: true; font-size: 10.5px;
+                                x: 260px; y: 48px; width: 64px; height: 26px; plain: true; font-size: 10.5px;
                                 text-color: Palette.accent-soft; caption: "Add DNS";
-                                tapped => { root.corp-dns-add(); }
+                                disabled: root.sharing || root.busy;
+                                tapped => { root.corp-dirty = true; root.corp-dns-add(); }
                             }
                             for dns[i] in root.corp-dns-list : Rectangle {
-                                x: 0px; y: 78px + i * 36px; width: 334px; height: 30px;
+                                x: 0px; y: 78px + i * 36px; width: 324px; height: 30px;
                                 dns-row := RowField {
-                                    x: 0px; width: 274px; text: dns;
-                                    edited => { root.corp-dns-edit(i, dns-row.edited-value); }
+                                    x: 0px; width: 264px; text: dns;
+                                    read-only: root.sharing || root.busy;
+                                    edited => { root.corp-dirty = true; root.corp-dns-edit(i, dns-row.edited-value); }
                                     accepted => { root.save-corporate(); }
                                 }
                                 ActionButton {
-                                    x: 280px; y: 0px; width: 54px; height: 30px; plain: true; font-size: 10px;
+                                    x: 270px; y: 0px; width: 54px; height: 30px; plain: true; font-size: 10px;
                                     caption: "Remove"; danger: true;
-                                    tapped => { root.corp-dns-remove(i); }
+                                    disabled: root.sharing || root.busy;
+                                    tapped => { root.corp-dirty = true; root.corp-dns-remove(i); }
                                 }
                             }
                             Hint { x: 0px; y: root.corp-dc-y; height: 16px; font-size: 12px; text: "Domain controllers (comma-separated)"; }
-                            Field { x: 0px; y: root.corp-dc-y + 18px; width: 332px; height: 30px; value <=> root.corp-dcs; }
+                            Field { x: 0px; y: root.corp-dc-y + 18px; width: 324px; height: 30px; read-only: root.sharing || root.busy; value <=> root.corp-dcs; edited => { root.corp-dirty = true; } }
                             Hint { x: 0px; y: root.corp-dc-y + 54px; height: 16px; font-size: 12px; text: "Protected corporate networks (CIDR, comma-separated)"; }
-                            Field { x: 0px; y: root.corp-dc-y + 72px; width: 332px; height: 30px; value <=> root.corp-protected; }
+                            Field { x: 0px; y: root.corp-dc-y + 72px; width: 324px; height: 30px; read-only: root.sharing || root.busy; value <=> root.corp-protected; edited => { root.corp-dirty = true; } }
                             Hint { x: 0px; y: root.corp-dc-y + 108px; height: 16px; font-size: 12px; text: "Internet-only DNS (comma-separated)"; }
-                            Field { x: 0px; y: root.corp-dc-y + 126px; width: 332px; height: 30px; value <=> root.corp-internet-dns; }
-                            Hint { x: 0px; y: root.corp-dc-y + 162px; width: 250px; height: 16px; font-size: 12px; text: "Approved resources (CIDR, ports optional)"; }
+                            Field { x: 0px; y: root.corp-dc-y + 126px; width: 324px; height: 30px; read-only: root.sharing || root.busy; value <=> root.corp-internet-dns; edited => { root.corp-dirty = true; } }
+                            Hint { x: 0px; y: root.corp-dc-y + 162px; width: 244px; height: 16px; font-size: 12px; text: "Approved resources (CIDR, ports optional)"; }
                             ActionButton {
-                                x: 264px; y: root.corp-dc-y + 157px; width: 70px; height: 24px; plain: true; font-size: 10.5px;
+                                x: 254px; y: root.corp-dc-y + 157px; width: 70px; height: 24px; plain: true; font-size: 10.5px;
                                 text-color: Palette.accent-soft; caption: "Add rule";
-                                tapped => { root.corp-approved-add(); }
+                                disabled: root.sharing || root.busy;
+                                tapped => { root.corp-dirty = true; root.corp-approved-add(); }
                             }
                             for approved[i] in root.corp-approved-list : Rectangle {
-                                x: 0px; y: root.corp-dc-y + 186px + i * 36px; width: 334px; height: 30px;
+                                x: 0px; y: root.corp-dc-y + 186px + i * 36px; width: 324px; height: 30px;
                                 net-row := RowField {
-                                    x: 0px; width: 172px; text: approved.network;
-                                    edited => { root.corp-approved-network-edit(i, net-row.edited-value); }
+                                    x: 0px; width: 166px; text: approved.network;
+                                    read-only: root.sharing || root.busy;
+                                    edited => { root.corp-dirty = true; root.corp-approved-network-edit(i, net-row.edited-value); }
                                 }
                                 ports-row := RowField {
-                                    x: 178px; width: 102px; text: approved.ports;
-                                    edited => { root.corp-approved-ports-edit(i, ports-row.edited-value); }
+                                    x: 172px; width: 98px; text: approved.ports;
+                                    read-only: root.sharing || root.busy;
+                                    edited => { root.corp-dirty = true; root.corp-approved-ports-edit(i, ports-row.edited-value); }
                                 }
                                 ActionButton {
-                                    x: 286px; y: 0px; width: 48px; height: 30px; plain: true; font-size: 9.5px;
+                                    x: 276px; y: 0px; width: 48px; height: 30px; plain: true; font-size: 9.5px;
                                     caption: "Del"; danger: true;
-                                    tapped => { root.corp-approved-remove(i); }
+                                    disabled: root.sharing || root.busy;
+                                    tapped => { root.corp-dirty = true; root.corp-approved-remove(i); }
                                 }
                             }
                             Hint { x: 0px; y: root.corp-rpc-y; height: 16px; font-size: 12px; text: "Dynamic RPC range (TCP start - end)"; }
-                            Field { x: 0px; y: root.corp-rpc-y + 18px; width: 156px; height: 30px; value <=> root.corp-rpc-start; }
-                            Field { x: 176px; y: root.corp-rpc-y + 18px; width: 156px; height: 30px; value <=> root.corp-rpc-end; }
-                            Hint { x: 0px; y: root.corp-toggle-y; height: 20px; font-size: 12px; text: "Block new devices by default"; }
-                            MiniToggle { accessible-label: "Block new devices by default"; x: 292px; y: root.corp-toggle-y - 1px; on: root.corp-default-blocked; requested => { root.corp-default-blocked = !root.corp-default-blocked; } }
-                            Hint { x: 0px; y: root.corp-toggle-y + 26px; height: 20px; font-size: 12px; text: "Allow direct public DNS for corporate devices"; }
-                            MiniToggle { accessible-label: "Allow direct public DNS for corporate devices"; x: 292px; y: root.corp-toggle-y + 25px; on: root.corp-public-dns; requested => { root.corp-public-dns = !root.corp-public-dns; } }
-                            Hint { x: 0px; y: root.corp-toggle-y + 52px; height: 20px; font-size: 12px; text: "Protect internal network addresses"; }
-                            MiniToggle { accessible-label: "Protect internal network addresses"; x: 292px; y: root.corp-toggle-y + 51px; on: root.corp-protect-internal; disabled: true; }
-                            Hint { x: 0px; y: root.corp-toggle-y + 78px; height: 20px; font-size: 12px; text: "Prevent corporate DNS access for guests"; }
-                            MiniToggle { accessible-label: "Prevent corporate DNS access for guests"; x: 292px; y: root.corp-toggle-y + 77px; on: root.corp-prevent-guest-dns; disabled: true; }
-                            Hint { x: 0px; y: root.corp-toggle-y + 104px; height: 20px; font-size: 12px; text: "Stop forwarding if enforcement fails"; }
-                            MiniToggle { accessible-label: "Stop forwarding if enforcement fails"; x: 292px; y: root.corp-toggle-y + 103px; on: root.corp-stop-on-failure; disabled: true; }
-                            Hint { x: 0px; y: root.corp-toggle-y + 130px; height: 20px; font-size: 12px; text: "Use Cloudflare WARP for internet traffic"; }
-                            MiniToggle { accessible-label: "Use Cloudflare WARP for internet traffic"; x: 292px; y: root.corp-toggle-y + 129px; on: root.corp-warp-internet; requested => { root.corp-warp-internet = !root.corp-warp-internet; } }
-                            Hint { x: 0px; y: root.corp-toggle-y + 158px; width: 332px; height: 36px; font-size: 11px; wrap: word-wrap; text: root.corp-warp-internet ? "AD and corporate DNS stay on the selected adapter. Internet access pauses if WARP disconnects." : "Corporate access is limited to approved DNS, domain controllers and resources. New devices never receive corporate access by default."; }
+                            Field { x: 0px; y: root.corp-rpc-y + 18px; width: 152px; height: 30px; read-only: root.sharing || root.busy; value <=> root.corp-rpc-start; edited => { root.corp-dirty = true; } }
+                            Field { x: 172px; y: root.corp-rpc-y + 18px; width: 152px; height: 30px; read-only: root.sharing || root.busy; value <=> root.corp-rpc-end; edited => { root.corp-dirty = true; } }
+                            Hint { x: 0px; y: root.corp-toggle-y; width: 274px; height: 20px; font-size: 12px; text: "Block new devices by default"; }
+                            MiniToggle { accessible-label: "Block new devices by default"; x: 282px; y: root.corp-toggle-y - 1px; on: root.corp-default-blocked; disabled: root.sharing || root.busy; requested => { root.corp-default-blocked = !root.corp-default-blocked; root.corp-dirty = true; } }
+                            Hint { x: 0px; y: root.corp-toggle-y + 26px; width: 274px; height: 20px; font-size: 12px; text: "Allow direct public DNS for corporate devices"; }
+                            MiniToggle { accessible-label: "Allow direct public DNS for corporate devices"; x: 282px; y: root.corp-toggle-y + 25px; on: root.corp-public-dns; disabled: root.sharing || root.busy; requested => { root.corp-public-dns = !root.corp-public-dns; root.corp-dirty = true; } }
+                            Hint { x: 0px; y: root.corp-toggle-y + 52px; width: 274px; height: 20px; font-size: 12px; text: "Protect internal network addresses"; }
+                            MiniToggle { accessible-label: "Protect internal network addresses"; x: 282px; y: root.corp-toggle-y + 51px; on: root.corp-protect-internal; disabled: true; }
+                            Hint { x: 0px; y: root.corp-toggle-y + 78px; width: 274px; height: 20px; font-size: 12px; text: "Prevent corporate DNS access for guests"; }
+                            MiniToggle { accessible-label: "Prevent corporate DNS access for guests"; x: 282px; y: root.corp-toggle-y + 77px; on: root.corp-prevent-guest-dns; disabled: true; }
+                            Hint { x: 0px; y: root.corp-toggle-y + 104px; width: 274px; height: 20px; font-size: 12px; text: "Stop forwarding if enforcement fails"; }
+                            MiniToggle { accessible-label: "Stop forwarding if enforcement fails"; x: 282px; y: root.corp-toggle-y + 103px; on: root.corp-stop-on-failure; disabled: true; }
+                            Hint { x: 0px; y: root.corp-toggle-y + 130px; width: 274px; height: 20px; font-size: 12px; text: "Use Cloudflare WARP for internet traffic"; }
+                            MiniToggle { accessible-label: "Use Cloudflare WARP for internet traffic"; x: 282px; y: root.corp-toggle-y + 129px; on: root.corp-warp-internet; disabled: root.sharing || root.busy; requested => { root.corp-warp-internet = !root.corp-warp-internet; root.corp-dirty = true; } }
+                            Hint { x: 0px; y: root.corp-toggle-y + 158px; width: 324px; height: 36px; font-size: 11px; wrap: word-wrap; text: root.corp-warp-internet ? "AD and corporate DNS stay on the selected adapter. Internet access pauses if WARP disconnects." : "Corporate access is limited to approved DNS, domain controllers and resources. New devices never receive corporate access by default."; }
                         }
                         ScrollThumb {
                             x: parent.width - 4px; y: 28px;

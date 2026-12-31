@@ -190,8 +190,9 @@ pub fn check(
     let effective_gateway = gateway.unwrap_or(hotsoul_core::gateway::GW);
     let config_valid =
         config.validate().is_ok() && config.validate_for_gateway(effective_gateway).is_ok();
+    let sources = adapter::sources();
     let upstream_ready = source.index != 0
-        && adapter::sources().into_iter().any(|live| {
+        && sources.iter().any(|live| {
             live.id == source.id && live.ipv4 == source.ipv4 && live.index == source.index
         });
     let uplink = Uplink {
@@ -218,8 +219,10 @@ pub fn check(
     };
     let saved_rules_rejected =
         config.validate().is_ok() && super::policies::CorporateRules::load(&config.domain).is_err();
-    let route_warning =
-        upstream_ready && adapter::verify_uplink_route(source.index, source.ipv4).warning();
+    let ethernet_with_warp = source.kind == adapter::SourceKind::Ethernet
+        && sources.iter().any(|s| s.kind == adapter::SourceKind::Warp);
+    let route_warning = upstream_ready
+        && adapter::verify_uplink_route(source.index, source.ipv4).warning_for(ethernet_with_warp);
     let started = Instant::now();
     let mut domain_controllers_available = 0usize;
     if config_valid && upstream_ready {
