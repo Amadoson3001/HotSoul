@@ -64,7 +64,7 @@ fn copy_to_clipboard(owner: windows_sys::Win32::Foundation::HWND, text: &str) ->
         fn GlobalUnlock(mem: *mut c_void) -> i32;
         fn GlobalFree(mem: *mut c_void) -> *mut c_void;
     }
-    if owner.is_null() || text.is_empty() || text.contains('\0') {
+    if text.is_empty() || text.contains('\0') {
         return false;
     }
     let data: Vec<u16> = text.encode_utf16().chain(Some(0)).collect();
@@ -289,6 +289,10 @@ fn click(ui: &Dashboard, x: f32, y: f32) {
         .dispatch_event(WindowEvent::PointerPressed { position, button });
     ui.window()
         .dispatch_event(WindowEvent::PointerReleased { position, button });
+}
+
+fn click_hotspot_switch(ui: &Dashboard) {
+    click(ui, 324., 157.);
 }
 
 fn split_list(raw: &str) -> impl Iterator<Item = &str> {
@@ -889,7 +893,11 @@ fn run() -> Result<(), slint::PlatformError> {
     });
     #[cfg(windows)]
     ui.on_copy_text(|text| {
-        let hwnd = unsafe { windows_sys::Win32::UI::Input::KeyboardAndMouse::GetActiveWindow() };
+        let mut hwnd =
+            unsafe { windows_sys::Win32::UI::Input::KeyboardAndMouse::GetActiveWindow() };
+        if hwnd.is_null() {
+            hwnd = unsafe { windows_sys::Win32::UI::WindowsAndMessaging::GetForegroundWindow() };
+        }
         copy_to_clipboard(hwnd, &text)
     });
     let weak_qr = ui.as_weak();
@@ -1658,13 +1666,13 @@ fn run() -> Result<(), slint::PlatformError> {
             // Clicking the titlebar must never trap subsequent pointer clicks.
             click(&u, 158., 20.);
             for expected in [5, 15, 1] {
-                click(&u, 295., 213.);
+                click(&u, 305., 296.);
                 assert_eq!(u.get_range_minutes(), expected);
             }
             // Hotspot switch, centered on the network name row.
-            click(&u, 322., 81.);
+            click_hotspot_switch(&u);
             assert!(u.get_sharing());
-            click(&u, 322., 81.);
+            click_hotspot_switch(&u);
             assert!(!u.get_sharing());
             // Hotspot settings row
             click(&u, 158., 533.);
@@ -1751,15 +1759,11 @@ fn run() -> Result<(), slint::PlatformError> {
                 assert!(u.invoke_inspect(30).contains("Mbps"));
                 u.window()
                     .dispatch_event(slint::platform::WindowEvent::PointerMoved {
-                        position: slint::LogicalPosition::new(188., 276.),
+                        position: slint::LogicalPosition::new(188., 365.),
                     });
                 snapshot(&u, "inspection.png");
                 u.window()
                     .dispatch_event(slint::platform::WindowEvent::PointerExited);
-                // Open the QR drawer from the left sharing action.
-                click(&u, 96., 156.);
-                assert_eq!(u.get_page(), 4);
-                snapshot(&u, "qr.png");
                 u.set_sharing(false);
                 u.set_clients(Default::default());
                 // Network row
@@ -1799,7 +1803,7 @@ fn run() -> Result<(), slint::PlatformError> {
                 snapshot(&u, "long-header.png");
                 u.set_ssid("Test network".into());
                 set_sources(&u, sample_sources(), "CloudflareWARP");
-                click(&u, 260., 156.);
+                click(&u, 258., 228.);
                 assert!(u.get_copied());
                 snapshot(&u, "copied.png");
                 set_sources(&u, without_vpn, "Ethernet");
@@ -1807,7 +1811,7 @@ fn run() -> Result<(), slint::PlatformError> {
                 snapshot(&u, "source-offline.png");
                 set_sources(&u, sample_sources(), "Ethernet");
                 click(&u, 563., 226.);
-                click(&u, 322., 81.);
+                click_hotspot_switch(&u);
                 assert!(!u.get_picker_open() && !u.get_sharing());
                 use slint::platform::{Key, WindowEvent};
                 let key = |k: Key| {
@@ -1854,14 +1858,14 @@ fn run() -> Result<(), slint::PlatformError> {
                 assert!(!u.get_picker_open());
                 u.set_sharing(false);
                 u.set_restricted(true);
-                click(&u, 322., 81.);
+                click_hotspot_switch(&u);
                 assert!(!u.get_sharing());
                 snapshot(&u, "policy.png");
                 u.set_npcap(true);
                 u.set_mobile(true);
-                click(&u, 268., 206.);
+                click(&u, 310., 294.);
                 assert!(u.get_custom() && !u.get_mobile() && u.get_sharing());
-                click(&u, 322., 81.);
+                click_hotspot_switch(&u);
                 assert!(!u.get_sharing());
                 u.set_custom(false);
                 u.invoke_open(0);
@@ -1900,7 +1904,7 @@ fn run() -> Result<(), slint::PlatformError> {
                 u.set_network_settings(true);
                 u.set_restricted(true);
                 u.set_npcap(false);
-                click(&u, 322., 81.);
+                click_hotspot_switch(&u);
                 assert!(!u.get_sharing());
                 u.set_npcap(true);
                 assert_eq!(
@@ -1922,9 +1926,9 @@ fn run() -> Result<(), slint::PlatformError> {
                     )
                     .is_empty()
                 );
-                click(&u, 322., 81.);
+                click_hotspot_switch(&u);
                 assert!(u.get_sharing());
-                click(&u, 322., 81.);
+                click_hotspot_switch(&u);
                 assert!(!u.get_sharing());
                 let panel = u.as_weak();
                 slint::Timer::single_shot(Duration::from_millis(200), move || {
@@ -1972,7 +1976,7 @@ fn run() -> Result<(), slint::PlatformError> {
                     u.set_note("Check Wi-Fi and internet access.".into());
                     let retry = u.as_weak();
                     u.on_retry(move || retry.unwrap().set_ready(true));
-                    click(&u, 288., 206.);
+                    click(&u, 310., 294.);
                     assert!(u.get_ready());
                     u.set_note("Ready".into());
                     // Corporate NAT settings, device access selector and diagnostics snapshots.
@@ -2086,7 +2090,23 @@ fn run() -> Result<(), slint::PlatformError> {
                             (size.width as f32 / u.window().scale_factor() - COMPACT_W).abs() < 2.
                         );
                         snapshot(&u, "compact.png");
-                        let _ = slint::quit_event_loop();
+                        // Capture the settled switch and the full live timer at compact width.
+                        set_sources(&u, sample_sources(), "Ethernet");
+                        u.set_live_source("Ethernet".into());
+                        u.set_health("Connected".into());
+                        u.set_sharing(true);
+                        slint::Timer::single_shot(Duration::from_millis(350), move || {
+                            u.set_uptime(12 * 60 + 48);
+                            snapshot(&u, "compact-live.png");
+                            // The QR view replaces the compact panel without a drawer.
+                            click(&u, 93., 228.);
+                            assert_eq!(u.get_page(), 4);
+                            assert_eq!(u.window().size(), size);
+                            snapshot(&u, "qr.png");
+                            click(&u, 332., 82.);
+                            assert_eq!(u.get_page(), 0);
+                            let _ = slint::quit_event_loop();
+                        });
                     });
                 });
             });

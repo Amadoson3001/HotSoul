@@ -127,14 +127,14 @@ impl TrafficGraph {
         pix.fill(if light {
             Color::WHITE
         } else {
-            Color::from_rgba8(16, 21, 28, 255)
+            Color::from_rgba8(23, 28, 35, 255)
         });
         let (w, h) = (w as f32, h as f32);
         let mut paint = Paint::default();
         if light {
-            paint.set_color_rgba8(226, 234, 242, 255);
+            paint.set_color_rgba8(221, 228, 236, 255);
         } else {
-            paint.set_color_rgba8(34, 42, 53, 255);
+            paint.set_color_rgba8(37, 44, 53, 255);
         }
         for i in 1..4 {
             pix.fill_rect(

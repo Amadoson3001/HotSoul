@@ -2,6 +2,7 @@ import { Palette } from "palette.slint";
 
 component Label inherits Text {
     color: Palette.text-primary;
+    font-family: Palette.body-font;
     font-size: 14px;
     vertical-alignment: center;
     overflow: elide;
@@ -15,8 +16,9 @@ component Display inherits Label {
     letter-spacing: -0.3px;
 }
 component Mono inherits Label {
-    font-family: Palette.mono-font;
+    font-family: Palette.body-font;
     font-size: 12px;
+    font-weight: 500;
 }
 component Rule inherits Rectangle {
     height: 1px;
@@ -56,11 +58,11 @@ component ActionButton inherits Rectangle {
     in property <bool> icon-only;
     in property <length> font-size: 14px;
     in property <color> text-color: root.primary ? #ffffff : Palette.text-primary;
-    in property <color> hover-bg: Palette.hover;
+    in property <color> hover-bg: Palette.control-hover;
     callback tapped;
     height: 36px;
-    border-radius: 6px;
-    opacity: root.disabled ? 0.5 : 1;
+    border-radius: 10px;
+    opacity: root.disabled ? 0.46 : 1;
     accessible-role: button;
     accessible-label: root.caption;
     accessible-action-default => { if !root.disabled { root.tapped(); } }
@@ -82,7 +84,7 @@ component ActionButton inherits Rectangle {
         : root.selected ? Palette.accent-fill
         : tap.has-hover && !root.disabled ? root.hover-bg
         : root.plain ? transparent
-        : Palette.surface;
+        : Palette.control-bg;
 
 
     animate opacity { duration: Palette.reduced ? 0ms : 140ms; easing: ease-out; }
@@ -144,7 +146,7 @@ component SegButton inherits Rectangle {
     border-color: Palette.accent-soft;
     callback tapped;
     height: 30px;
-    border-radius: 5px;
+    border-radius: 7px;
     background: root.track-pill
         ? (tap.has-hover && !root.disabled && !root.selected ? Palette.surface : transparent)
         : (root.selected ? Palette.accent-fill : (tap.has-hover && !root.disabled ? Palette.hover : transparent));
@@ -173,50 +175,134 @@ component ScrollThumb inherits Rectangle {
     width: 3px;
     height: root.thumb-height;
     y: 4px + clamp(-root.content-y / root.max-scroll, 0, 1) * (root.track-height - root.thumb-height);
-    background: #6c788b;
+    background: Palette.border;
     border-radius: 2px;
 }
-component PowerSwitch inherits Rectangle {
-    in-out property <bool> on;
-    in property <bool> busy;
-    in property <bool> pulse;
+component CompactButton inherits Rectangle {
+    in property <string> caption;
+    in property <image> glyph;
     in property <bool> disabled;
-    callback requested();
-    width: 52px;
-    height: 28px;
-    border-radius: 14px;
-    opacity: root.disabled ? 0.5 : 1;
-    background: root.busy ? (root.pulse ? Palette.accent-hover : Palette.accent-solid) : root.on ? Palette.live-switch : #343a47;
+    in property <bool> icon-only;
+    callback tapped();
+    private property <float> scale: tap.pressed || keyboard-pressed ? 0.975 : 1;
+    private property <bool> keyboard-pressed;
+
+    forward-focus: keyboard;
     accessible-role: button;
-    accessible-label: root.on ? "Stop hotspot" : "Start hotspot";
-    accessible-action-default => { if !root.busy { root.requested(); } }
-    focus := FocusScope {
-        enabled: !root.busy;
+    accessible-label: root.caption;
+    accessible-enabled: !root.disabled;
+    accessible-action-default => { if !root.disabled { root.tapped(); } }
+    opacity: root.disabled ? 0.46 : 1;
+    animate scale { duration: Palette.reduced ? 0ms : 160ms; easing: ease; }
+
+    Rectangle {
+        x: (parent.width - self.width) / 2;
+        y: (parent.height - self.height) / 2;
+        width: parent.width * root.scale;
+        height: parent.height * root.scale;
+        border-radius: 10px * root.scale;
+        border-width: keyboard.has-focus ? 2px : 0px;
+        border-color: Palette.accent-soft;
+        background: tap.has-hover && !root.disabled ? Palette.control-hover : Palette.control-bg;
+
+        if root.icon-only : Image {
+            width: 17px * root.scale;
+            height: self.width;
+            source: root.glyph;
+            colorize: Palette.control-ink;
+        }
+        if !root.icon-only : HorizontalLayout {
+            alignment: center;
+            cross-axis-alignment: center;
+            spacing: 6px * root.scale;
+            Image {
+                width: 17px * root.scale;
+                height: self.width;
+                source: root.glyph;
+                colorize: Palette.control-ink;
+            }
+            Label {
+                text: root.caption;
+                font-family: Palette.body-font;
+                font-size: 13px * root.scale;
+                font-weight: 550;
+                color: Palette.control-ink;
+                accessible-live-region: polite;
+            }
+        }
+    }
+    keyboard := FocusScope {
+        enabled: !root.disabled;
+        focus-changed-event => { if !self.has-focus { root.keyboard-pressed = false; } }
         key-pressed(event) => {
-            if event.text == Key.Return || event.text == Key.Space {
+            if event.text == Key.Return || event.text == " " { root.keyboard-pressed = true; return accept; }
+            return reject;
+        }
+        key-released(event) => {
+            if root.keyboard-pressed && (event.text == Key.Return || event.text == " ") {
+                root.keyboard-pressed = false;
+                root.tapped();
+                return accept;
+            }
+            return reject;
+        }
+    }
+    tap := TouchArea {
+        enabled: !root.disabled;
+        mouse-cursor: pointer;
+        clicked => { root.tapped(); }
+    }
+}
+
+component PowerSwitch inherits Rectangle {
+    in property <bool> on;
+    in property <bool> busy;
+    in property <bool> covered;
+    in property <bool> muted;
+    callback requested();
+    private property <bool> disabled: root.busy || root.covered;
+    width: 52px;
+    height: 44px;
+    accessible-role: switch;
+    accessible-label: "Hotspot";
+    accessible-checked: root.on;
+    accessible-enabled: !root.disabled;
+    accessible-action-default => { if !root.disabled { root.requested(); } }
+    focus := FocusScope {
+        enabled: !root.disabled;
+        key-pressed(event) => {
+            if event.text == Key.Return || event.text == " " {
                 root.requested();
                 return accept;
             }
             return reject;
         }
     }
-    border-width: focus.has-focus ? 2px : 1px;
-    border-color: focus.has-focus ? Palette.accent-soft : root.busy || tap.has-hover ? Palette.accent-bright : root.on ? Palette.live-switch-border : #525b6e;
-
-
-    animate opacity { duration: Palette.reduced ? 0ms : 150ms; easing: ease-out; }
     Rectangle {
-        width: tap.pressed && !root.busy ? 24px : 20px;
-        height: 20px;
+        private property <float> scale: tap.pressed ? 0.975 : 1;
+        x: (parent.width - self.width) / 2;
         y: (parent.height - self.height) / 2;
-        x: root.busy ? (parent.width - self.width) / 2 : root.on ? parent.width - self.width - 4px : 4px;
-        border-radius: 10px;
-        background: #ffffff;
-        animate x { duration: Palette.reduced ? 0ms : 180ms; easing: cubic-bezier(0.22, 1, 0.36, 1); }
-        animate width { duration: Palette.reduced ? 0ms : 100ms; easing: ease-out; }
+        width: 52px * self.scale;
+        height: 29px * self.scale;
+        border-radius: 20px;
+        opacity: root.muted ? 0.5 : 1;
+        background: root.on ? Palette.live-switch : Palette.switch-off;
+        border-width: focus.has-focus ? 2px : 0px;
+        border-color: Palette.accent-soft;
+        animate scale { duration: Palette.reduced ? 0ms : 160ms; easing: ease; }
+        Rectangle {
+            private property <length> position: root.on ? 27px : 4px;
+            width: 21px * parent.scale;
+            height: self.width;
+            y: (parent.height - self.height) / 2;
+            x: self.position * parent.scale;
+            border-radius: self.width / 2;
+            background: root.on ? Palette.live-knob : Palette.switch-off-knob;
+            animate position { duration: Palette.reduced ? 0ms : 220ms; easing: ease; }
+        }
     }
     tap := TouchArea {
-        enabled: !root.busy;
+        enabled: !root.disabled;
         mouse-cursor: pointer;
         clicked => { root.requested(); }
     }
@@ -229,7 +315,7 @@ component MiniToggle inherits Rectangle {
     accessible-label: "Keep band until exit";
     accessible-enabled: !root.disabled;
     accessible-action-default => { if !root.disabled { root.requested(); } }
-    opacity: root.disabled ? 0.65 : 1;
+    opacity: root.disabled ? 0.46 : 1;
     keyboard := FocusScope {
         enabled: !root.disabled;
         key-pressed(event) => {
@@ -237,22 +323,22 @@ component MiniToggle inherits Rectangle {
             return reject;
         }
     }
-    width: 40px;
-    height: 22px;
-    border-radius: 11px;
-    background: root.on ? Palette.accent-solid : #343a47;
-    border-width: keyboard.has-focus ? 2px : 1px;
-    border-color: keyboard.has-focus ? Palette.accent-soft : root.on ? Palette.accent-bright : #525b6e;
+    width: 42px;
+    height: 24px;
+    border-radius: 12px;
+    background: root.on ? Palette.live-switch : Palette.switch-off;
+    border-width: keyboard.has-focus ? 2px : 0px;
+    border-color: Palette.accent-soft;
 
 
     Rectangle {
-        width: 16px;
-        height: 16px;
+        width: 18px;
+        height: 18px;
         y: (parent.height - self.height) / 2;
         x: root.on ? 21px : 3px;
-        border-radius: 8px;
-        background: #ffffff;
-        animate x { duration: Palette.reduced ? 0ms : 150ms; easing: ease-out; }
+        border-radius: 9px;
+        background: root.on ? Palette.live-knob : Palette.switch-off-knob;
+        animate x { duration: Palette.reduced ? 0ms : 180ms; easing: ease; }
     }
     TouchArea {
         enabled: !root.disabled;
@@ -278,7 +364,7 @@ component Meter inherits Rectangle {
 component MenuRow inherits Rectangle {
     in property <string> caption;
     in property <string> summary;
-    in property <length> summary-start: 158px;
+    in property <length> summary-start: 166px;
     in property <string> detail;
     in property <string> badge;
     in property <bool> badge-active;
@@ -297,30 +383,30 @@ component MenuRow inherits Rectangle {
     border-color: Palette.accent-soft;
     callback tapped;
     height: 54px;
-    border-radius: 7px;
-    background: tap.pressed ? Palette.pressed : root.active ? Palette.accent-fill : tap.has-hover ? Palette.surface : transparent;
+    border-radius: 12px;
+    background: tap.pressed ? Palette.pressed : root.active ? Palette.accent-fill : tap.has-hover ? Palette.control-bg : transparent;
 
     Image {
-        x: 12px;
+        x: 16px;
         y: 17px;
         width: 19px;
         height: 19px;
         source: root.glyph;
-        colorize: root.active ? Palette.text-primary : Palette.text-secondary;
+        colorize: root.active ? Palette.accent-soft : Palette.text-secondary;
     }
     Label {
-        x: 42px;
+        x: 46px;
         y: root.detail == "" ? 0px : 6px;
         height: root.detail == "" ? 54px : 22px;
-        width: root.summary != "" ? root.summary-start - self.x - 2px : root.badge != "" ? parent.width - 108px : parent.width - 68px;
+        width: root.summary != "" ? root.summary-start - self.x - 2px : root.badge != "" ? parent.width - 112px : parent.width - 72px;
         text: root.caption;
-        font-size: 14.5px;
+        font-size: 14px;
         font-weight: root.active ? 600 : 500;
         color: Palette.text-primary;
 
     }
     if root.detail != "" : Hint {
-        x: 42px; y: 28px; height: 18px; width: 269px;
+        x: 46px; y: 28px; height: 18px; width: 269px;
         text: root.detail; font-size: 12px; color: Palette.text-muted;
     }
     if root.summary != "" && root.detail == "" : Hint {
@@ -336,7 +422,7 @@ component MenuRow inherits Rectangle {
         wrap: word-wrap;
     }
     if root.badge != "" : Rectangle {
-        x: parent.width - 50px;
+        x: parent.width - 54px;
         y: 16px;
         width: 24px;
         height: 22px;
@@ -356,7 +442,7 @@ component MenuRow inherits Rectangle {
         }
     }
     Image {
-        x: tap.has-hover || root.active ? parent.width - 18px : parent.width - 21px;
+        x: tap.has-hover || root.active ? parent.width - 22px : parent.width - 25px;
         y: (parent.height - 13px) / 2;
         width: 13px;
         height: 13px;
@@ -395,7 +481,7 @@ component SourceRow inherits Rectangle {
     in property <bool> highlighted;
     callback pick();
     height: 40px;
-    border-radius: 6px;
+    border-radius: 10px;
     background: root.chosen ? Palette.accent-fill : tap.has-hover || root.highlighted ? Palette.hover : transparent;
     border-width: root.highlighted ? 1px : 0px;
     border-color: Palette.accent-border;
@@ -436,7 +522,7 @@ component DeviceRow inherits Rectangle {
     in property <bool> locked;
     callback pick();
     height: 56px;
-    border-radius: 6px;
+    border-radius: 10px;
     in property <int> kind;
     background: root.chosen ? Palette.accent-fill : tap.has-hover && !root.locked ? Palette.surface : transparent;
 
@@ -500,7 +586,7 @@ component Field inherits Rectangle {
     callback edited();
     callback accepted();
     height: 36px;
-    border-radius: 6px;
+    border-radius: 9px;
     border-width: 1px;
     background: Palette.well;
     opacity: root.read-only ? 0.62 : 1;
@@ -514,6 +600,7 @@ component Field inherits Rectangle {
         read-only: root.read-only;
         vertical-alignment: center;
         color: Palette.text-primary;
+        font-family: Palette.body-font;
         font-size: 14px;
         single-line: true;
         input-type: root.secret && !root.revealed ? password : text;
@@ -552,7 +639,7 @@ component RowField inherits Rectangle {
     callback edited();
     callback accepted();
     height: 30px;
-    border-radius: 6px;
+    border-radius: 9px;
     border-width: 1px;
     background: Palette.well;
     opacity: root.read-only ? 0.62 : 1;
@@ -565,6 +652,7 @@ component RowField inherits Rectangle {
         read-only: root.read-only;
         vertical-alignment: center;
         color: Palette.text-primary;
+        font-family: Palette.body-font;
         font-size: 13px;
         single-line: true;
         selection-background-color: Palette.accent-selection;
@@ -605,8 +693,8 @@ export component Dashboard inherits Window {
     changed range-minutes => {root.redraw-chart();}
     in-out property <int> range-minutes: 1;
     callback resize-height(float);
-    background: Palette.well;
-    default-font-family: "Segoe UI";
+    background: Palette.base;
+    default-font-family: Palette.body-font;
     default-font-size: 14px;
 
     in property <bool> reduced-motion;
@@ -729,10 +817,17 @@ export component Dashboard inherits Window {
     private property <int> row-count: min(6, root.uplinks.length - root.first-row);
     private property <bool> missing: (root.sharing && root.info == "Waiting for internet source") || (root.uplinks.length > 0 && root.selected-source != "Automatic" && root.profile.name == "");
     private property <bool> uplink-connected: !root.missing && root.profile.address != "";
-    private property <bool> long-ssid: root.text-len(root.ssid) > 24;
     private property <bool> long-source: root.text-len(root.display-source) > 26;
     private property <string> display-source: root.profile.label != "" ? root.profile.label
         : root.effective-source == "CloudflareWARP" ? "Cloudflare WARP" : root.effective-source;
+    private property <string> compact-source: root.uplink-connected || root.missing ? root.display-source
+        : root.unavailable ? (root.custom ? "HotSoul router" : "Windows ICS")
+        : root.held && root.note == "Ready" ? "Wi-Fi band held until exit"
+        : root.sharing && root.live-source != "" ? root.live-source
+        : root.has-note-alert || root.busy || root.note == "Settings saved" ? root.display-source
+        : root.note;
+    private property <string> compact-address: root.missing ? "Offline"
+        : root.saved ? "Settings saved" : root.uplink-connected ? root.profile.address : "";
 
     Timer {
         running: root.window-active;
@@ -834,18 +929,22 @@ export component Dashboard inherits Window {
     in-out property <int> pending-action: 0;
     private property <int> elapsed: 0;
     in property <int> uptime: 0;
-    private property <int> up-min: Math.floor(root.uptime / 60);
+    private property <int> up-hour: Math.floor(root.uptime / 3600);
+    private property <int> up-min: Math.mod(Math.floor(root.uptime / 60), 60);
     private property <int> up-sec: Math.mod(root.uptime, 60);
     private property <string> uptime-text:
-        (root.up-min < 10 ? "0" : "") + root.up-min + ":" + (root.up-sec < 10 ? "0" : "") + root.up-sec;
+        (root.up-hour < 10 ? "0" : "") + root.up-hour + ":"
+        + (root.up-min < 10 ? "0" : "") + root.up-min + ":"
+        + (root.up-sec < 10 ? "0" : "") + root.up-sec;
     private property <bool> pulse: false;
     private property <bool> slide: false;
-    private property <bool> show-quick-copy: root.password != "" && !root.busy;
+    private property <bool> qr-open: root.page == 4;
+    private property <bool> share-actions-disabled: root.password == "" || root.busy || root.qr-open;
     private property <bool> show-notice: root.busy || root.unavailable || root.has-note-alert || (!root.admin && !root.sharing);
-    private property <length> graph-bottom: 306px + root.extra;
-    private property <length> notice-y: root.show-quick-copy ? 150px : 96px;
+    private property <length> graph-bottom: 354px + root.extra;
+    private property <length> notice-y: 238px;
     private property <bool> show-radio: !root.show-notice && root.sharing && root.direct && root.radio != "";
-    private property <length> graph-top: root.show-notice ? root.notice-y + 48px : 156px;
+    private property <length> graph-top: root.show-notice ? root.notice-y + 42px : root.notice-y;
     changed busy => {
         root.elapsed = 0;
         root.pulse = false;
@@ -887,12 +986,12 @@ export component Dashboard inherits Window {
     in property <string> ssid: "HotSoul";
     in property <string> password;
     changed ssid => {
-        if root.page == 4 {
+        if root.qr-open {
             root.refresh-qr();
         }
     }
     changed password => {
-        if root.page == 4 {
+        if root.qr-open {
             root.refresh-qr();
         }
     }
@@ -906,19 +1005,22 @@ export component Dashboard inherits Window {
     out property <bool> copied;
     property <[string]> bands: ["Auto", "2.4 GHz", "5 GHz", "Compat"];
 
-    Timer {
+    copied-feedback := Timer {
         running: root.copied;
-        interval: 1500ms;
+        interval: 1600ms;
         triggered => { root.copied = false; }
     }
 
-    property <float> progress: root.page == 0 ? 0 : 1;
-    animate progress { duration: Palette.reduced ? 0ms : root.page == 0 ? 160ms : 200ms; easing: cubic-bezier(0.22, 1, 0.36, 1); }
+    private property <bool> drawer-open: root.page >= 1 && root.page <= 3;
+    property <float> progress: root.drawer-open ? 1 : 0;
+    animate progress { duration: Palette.reduced ? 0ms : root.drawer-open ? 200ms : 160ms; easing: cubic-bezier(0.22, 1, 0.36, 1); }
     changed progress => {
         root.resize(round(376 + 392 * root.progress));
     }
 
     public function open(next: int) {
+        if next == 4 && root.share-actions-disabled { return; }
+        let return-to-qr-button = root.qr-open && next == 0;
         if root.note == "Save or cancel network changes first." || root.note == "Diagnostics copied" {root.note = root.sharing ? "Sharing enabled" : "Ready";}
         root.limits-for = "";
         root.editing = "";
@@ -949,10 +1051,12 @@ export component Dashboard inherits Window {
             edit-band = target-band;
             error = "";
         }
-        if next != 0 {
+        if next >= 1 && next <= 3 {
             content = next;
         }
         page = next;
+        if next == 4 { close-qr.focus(); }
+        if return-to-qr-button { show-qr.focus(); }
     }
 
     in-out property <string> draft-choice;
@@ -1009,7 +1113,9 @@ export component Dashboard inherits Window {
     }
 
     function copy-password(value: string) {
+        let already-copied = root.copied;
         root.copied = root.copy-text(value);
+        if root.copied && already-copied { copied-feedback.restart(); }
         if !root.copied {
             root.note = "Clipboard unavailable. Try copying again.";
         } else if root.note == "Clipboard unavailable. Try copying again." {
@@ -1058,50 +1164,27 @@ export component Dashboard inherits Window {
         background: transparent;
     }
 
-    // Titlebar (40px)
+    // Frameless window controls and drag surface.
     Rectangle {
         x: 1px;
         y: 1px;
         width: parent.width - 2px;
         height: 39px;
         background: Palette.titlebar;
-        Image {
-            source: @image-url("signal.svg");
-            width: 20px;
-            height: 20px;
-            x: 15px;
-            y: 10px;
-        }
-        Display {
-            x: 42px;
+        accessible-role: window-title-bar;
+        Hint {
+            x: 17px;
             y: 0px;
             height: 39px;
-            text: "HotSoul";
-            font-weight: 600;
-            font-size: 16px;
-            color: Palette.text-primary;
+            width: 108px;
+            font-size: 12px;
+            text: root.admin ? "Administrator" : "Standard account";
         }
-        Pill {
-            x: 108px;
-            y: 8px;
-            width: root.busy ? 118px : root.sharing ? (root.up-min >= 100 ? 114px : 102px) : root.admin ? 64px : 80px;
-            caption: root.busy
-                ? (root.elapsed == 0 ? "Working…" : "Working · " + root.elapsed + "s")
-                : root.sharing
-                ? "Live · " + root.uptime-text
-                : root.admin
-                ? "Admin"
-                : "Standard";
-            fill: root.busy ? Palette.accent-badge : root.sharing ? Palette.live-bg : transparent;
-            stroke: transparent;
-            text-color: root.busy ? Palette.accent-soft : root.sharing ? Palette.live-text : Palette.text-secondary;
-        }
-        if root.sharing && !root.busy && root.width > 470px : Hint {
-            x: 226px; y: 0px; height: 39px; width: 74px;
+        if root.sharing && !root.busy && root.health != "Connected" && root.health != "Unknown" : Hint {
+            x: 132px; y: 0px; height: 39px; width: 122px;
             text: root.health; font-size: 12px;
-            color: root.health == "Connected" || root.health == "WARP on" ? Palette.live-text
-                : root.health == "Checking" || root.health == "Unknown" ? Palette.text-muted
-                : Palette.danger-text;
+            color: root.health == "WARP on" ? Palette.live-text
+                : root.health == "Checking" ? Palette.text-muted : Palette.danger-text;
         }
         TouchArea {
             x: 0px;
@@ -1174,144 +1257,272 @@ export component Dashboard inherits Window {
         height: root.height - 41px;
         background: Palette.base;
 
-        // Restrained 2px live accent bar across the top edge.
+        // Hotspot summary card.
         Rectangle {
-            x: 0px;
-            y: 0px;
-            width: parent.width;
-            height: 2px;
-            background: root.busy ? Palette.accent-line : root.sharing ? Palette.live : transparent;
-
+            x: 8px;
+            y: 8px;
+            width: parent.width - 16px;
+            height: 219px;
+            border-radius: 16px;
+            background: Palette.card;
+            drop-shadow-blur: 8px;
+            drop-shadow-offset-y: 2px;
+            drop-shadow-color: Palette.shadow-soft;
         }
-
-        // The ember from the HotSoul mark: cool while idle, flame-green while sharing.
         Rectangle {
-            x: 18px;
-            y: 26px;
-            width: 3px;
-            height: 30px;
-            border-radius: 1.5px;
-            background: root.busy ? Palette.accent-line : root.sharing ? Palette.live : Palette.accent-border;
+            x: 8px;
+            y: 8px;
+            width: parent.width - 16px;
+            height: 219px;
+            background: Palette.card;
+            border-radius: 16px;
+            border-width: 1px;
+            border-color: Palette.line;
+            drop-shadow-blur: 26px;
+            drop-shadow-offset-y: 10px;
+            drop-shadow-color: Palette.shadow-card;
 
-        }
+            Rectangle {
+                visible: !root.qr-open;
+                x: 17px;
+                y: 1px;
+                width: parent.width - 34px;
+                height: parent.height - 2px;
 
-        // Keep the hotspot name and the control for its state on one baseline.
-        HorizontalLayout {
-            x: 27px;
-            y: 20px;
-            width: 320px;
-            height: 42px;
-            cross-axis-alignment: center;
-            spacing: 8px;
-            Display {
-                text: root.ssid;
-                horizontal-stretch: 1;
-                min-width: 0px;
-                font-size: root.long-ssid ? 17px : 25px;
-                font-weight: 600;
-                wrap: word-wrap;
-                overflow: elide;
-            }
-            state-label := Hint {
-                width: root.busy ? 72px : 36px;
-                horizontal-stretch: 0;
-                horizontal-alignment: right;
-                font-weight: 500;
-                color: root.busy ? Palette.accent-soft : root.sharing ? Palette.live-status : Palette.text-secondary;
-                text: root.restoring ? "Restoring" : root.busy
-                    ? (root.pending-action == 2 ? "Stopping" : root.pending-action == 1 ? "Starting" : root.sharing ? "Updating" : "Saving")
-                    : root.sharing ? "On" : "Off";
-            }
-            PowerSwitch {
-                on: root.sharing;
-                busy: root.busy;
-                pulse: root.pulse;
-                disabled: root.unavailable || !root.ready;
-                requested => {
-                    if root.unavailable {
-                        root.open(3);
-                    } else if !root.ready && !root.busy {
-                        root.retry();
-                    } else if !root.busy && !root.sharing {
-                        root.start-sharing();
-                    } else if !root.busy {
-                        root.pending-action = 2;
-                        root.power(false);
+                Image {
+                    x: 0px;
+                    y: 16.5px;
+                    width: 24px;
+                    height: 26px;
+                    source: @image-url("compact-signal.svg");
+                    colorize: Palette.accent-line;
+                }
+                Image {
+                    x: 0px;
+                    y: 16.5px;
+                    width: 24px;
+                    height: 26px;
+                    source: @image-url("compact-flame.svg");
+                    colorize: Palette.live;
+                }
+                Label {
+                    x: 32px;
+                    y: 0px;
+                    height: 58px;
+                    text: "HotSoul";
+                    font-family: Palette.body-font;
+                    font-size: 16px;
+                    font-weight: 650;
+                    letter-spacing: -0.45px;
+                    color: Palette.text-primary;
+                }
+                HorizontalLayout {
+                    y: 0px;
+                    width: parent.width;
+                    height: 58px;
+                    alignment: end;
+                    cross-axis-alignment: center;
+                    spacing: 8px;
+                    Rectangle {
+                        width: 7px;
+                        height: 7px;
+                        border-radius: 3.5px;
+                        background: compact-status.color;
+                        Rectangle {
+                            x: -4px;
+                            y: -4px;
+                            width: 15px;
+                            height: 15px;
+                            border-radius: 7.5px;
+                            background: compact-status.color.transparentize(0.88);
+                        }
+                    }
+                    compact-status := Label {
+                        text: root.restoring ? "Restoring"
+                            : root.busy ? (root.pending-action == 2 ? "Stopping" : root.pending-action == 1 ? "Starting" : "Working")
+                            : root.sharing ? "Live" : "Off";
+                        font-family: Palette.body-font;
+                        font-size: 13px;
+                        font-weight: 550;
+                        color: root.busy ? Palette.accent-soft : root.sharing ? Palette.live : Palette.text-muted;
+                    }
+                    if root.sharing && !root.busy : Label {
+                        text: root.uptime-text;
+                        font-family: Palette.body-font;
+                        font-size: 12px;
+                        font-weight: 450;
+                        color: Palette.text-muted;
                     }
                 }
-            }
-        }
+                Rectangle {
+                    y: 58px;
+                    height: 1px;
+                    background: Palette.line;
+                }
 
-        // The address takes only the room it needs so long adapter names stay readable.
-        HorizontalLayout {
-            x: 27px;
-            y: 62px;
-            width: 320px;
-            height: 20px;
-            cross-axis-alignment: center;
-            spacing: 8px;
-            if root.uplink-connected || root.missing : SourceIcon {
-                width: 18px;
-                height: 18px;
-                kind: root.missing ? "offline" : root.profile.kind;
+                Label {
+                    x: 0px;
+                    y: 82px;
+                    width: parent.width - 62px;
+                    height: 28px;
+                    text: root.ssid;
+                    font-family: Palette.display-font;
+                    font-size: 23px;
+                    font-weight: 650;
+                    letter-spacing: -0.85px;
+                    color: Palette.text-primary;
+                }
+                HorizontalLayout {
+                    x: 0px;
+                    y: 118px;
+                    width: parent.width - 62px;
+                    height: 17px;
+                    alignment: start;
+                    cross-axis-alignment: center;
+                    spacing: 5px;
+                    if root.uplink-connected || root.missing : SourceIcon {
+                        width: 16px;
+                        height: 16px;
+                        kind: root.missing ? "offline" : root.profile.kind;
+                        colorize: root.missing ? Palette.danger-text : Palette.text-muted;
+                    }
+                    Label {
+                        text: root.compact-source;
+                        // Reserve the icon, separator and gaps before eliding the adapter.
+                        max-width: parent.width - (root.compact-address == "" ? 21px : compact-address-label.preferred-width + 42px);
+                        font-family: Palette.body-font;
+                        font-size: 12px;
+                        color: root.missing ? Palette.danger-text : Palette.text-muted;
+                    }
+                    if root.compact-address != "" && root.compact-source != "" : Rectangle {
+                        width: 9px;
+                        height: 3px;
+                        Rectangle {
+                            width: 3px;
+                            height: 3px;
+                            border-radius: 1.5px;
+                            background: Palette.text-muted.transparentize(0.4);
+                        }
+                    }
+                    compact-address-label := Label {
+                        visible: root.compact-address != "";
+                        min-width: self.preferred-width;
+                        text: root.compact-address;
+                        font-family: Palette.body-font;
+                        font-size: 12px;
+                        color: root.missing ? Palette.danger-text : root.saved ? Palette.live : Palette.text-muted;
+                    }
+                }
+                PowerSwitch {
+                    x: parent.width - self.width;
+                    y: 86.5px;
+                    on: root.sharing;
+                    busy: root.busy;
+                    covered: root.qr-open;
+                    muted: root.unavailable || !root.ready;
+                    requested => {
+                        if root.unavailable {
+                            root.open(3);
+                        } else if !root.ready && !root.busy {
+                            root.retry();
+                        } else if !root.busy && !root.sharing {
+                            root.start-sharing();
+                        } else if !root.busy {
+                            root.pending-action = 2;
+                            root.power(false);
+                        }
+                    }
+                }
+                show-qr := CompactButton {
+                    x: 0px;
+                    y: 157.5px;
+                    width: (parent.width - 7px) * 0.73 / 1.73;
+                    height: 44px;
+                    caption: "QR code";
+                    glyph: @image-url("qr-code.svg");
+                    disabled: root.share-actions-disabled;
+                    tapped => { root.open(4); }
+                }
+                CompactButton {
+                    x: show-qr.width + 7px;
+                    y: show-qr.y;
+                    width: parent.width - self.x;
+                    height: 44px;
+                    caption: root.copied ? "Copied!" : "Copy password";
+                    glyph: @image-url("copy.svg");
+                    disabled: root.share-actions-disabled;
+                    tapped => { root.copy-password(root.password); }
+                }
             }
-            Hint {
-                horizontal-stretch: 1;
-                min-width: 0px;
-                font-size: root.long-source ? 11.5px : 13px;
-                color: root.missing ? Palette.danger-text : Palette.text-secondary;
-                text: root.uplink-connected || root.missing ? root.display-source
-                    : root.unavailable ? (root.custom ? "HotSoul router" : "Windows ICS")
-                    : root.held && root.note == "Ready" ? "Wi-Fi band held until exit"
-                    : root.sharing && root.live-source != "" ? root.live-source
-                    : root.has-note-alert || root.busy || root.note == "Settings saved" ? root.display-source
-                    : root.note;
-            }
-            Mono {
-                width: min(self.preferred-width, 118px);
-                horizontal-stretch: 0;
-                horizontal-alignment: right;
-                color: root.missing ? Palette.danger-text : root.saved ? Palette.live-text : Palette.text-muted;
-                text: root.missing ? "Offline" : root.saved ? "Settings saved" : root.uplink-connected ? root.profile.address : "";
-            }
-        }
-        if root.show-quick-copy : HorizontalLayout {
-            x: 27px;
-            y: 96px;
-            width: 320px;
-            height: 40px;
-            spacing: 12px;
-            ActionButton {
-                width: 133px;
-                font-size: 14px;
-                glyph: @image-url("qr-code.svg");
-                caption: "QR code";
-                selected: root.page == 4;
-                text-color: self.selected ? Palette.accent-soft : Palette.text-primary;
-                tapped => { root.open(root.page == 4 ? 0 : 4); }
-            }
-            ActionButton {
-                horizontal-stretch: 1;
-                font-size: 14px;
-                glyph: root.copied ? @image-url("check.svg") : @image-url("copy.svg");
-                caption: root.copied ? "Copied" : "Copy password";
-                text-color: root.copied ? Palette.live-text : Palette.text-primary;
-                tapped => { root.copy-password(root.password); }
+
+            FocusScope {
+                width: parent.width;
+                height: parent.height;
+                visible: root.qr-open;
+                enabled: root.qr-open;
+                forward-focus: close-qr;
+                key-pressed(event) => {
+                    if event.text == Key.Escape { root.open(0); return accept; }
+                    return reject;
+                }
+                Rectangle {
+                    x: (parent.width - self.width) / 2;
+                    y: 20px;
+                    width: 154px;
+                    height: 154px;
+                    border-radius: 12px;
+                    background: #ffffff;
+                    border-width: 1px;
+                    border-color: Palette.line;
+                    clip: true;
+                    Image {
+                        width: 152px;
+                        height: 152px;
+                        source: root.qr-image;
+                        image-fit: contain;
+                        image-rendering: pixelated;
+                        accessible-role: image;
+                        accessible-label: "Wi-Fi QR code for " + root.ssid;
+                    }
+                }
+                Label {
+                    x: 17px;
+                    y: 182px;
+                    width: parent.width - 34px;
+                    height: 18px;
+                    text: root.ssid;
+                    horizontal-alignment: center;
+                    font-family: Palette.body-font;
+                    font-size: 13px;
+                    font-weight: 550;
+                    color: Palette.text-primary;
+                }
+                close-qr := CompactButton {
+                    x: parent.width - 57px;
+                    y: 13px;
+                    width: 44px;
+                    height: 44px;
+                    icon-only: true;
+                    glyph: @image-url("close.svg");
+                    caption: "Close QR code";
+                    disabled: !root.qr-open;
+                    tapped => { root.open(0); }
+                }
             }
         }
         // Reserved status/callout slot (working progress, admin elevation, or unavailable config)
         if root.busy : Rectangle {
-            x: 27px;
+            x: 8px;
             y: root.notice-y;
-            width: 320px;
+            width: 360px;
             height: 32px;
-            border-radius: 6px;
+            border-radius: 10px;
             background: Palette.accent-callout;
             border-width: 1px;
             border-color: Palette.accent-callout-border;
             Rectangle {
-                x: 10px;
-                y: 11px;
+                x: 16px;
+                y: 12px;
                 width: 8px;
                 height: 8px;
                 border-radius: 4px;
@@ -1319,16 +1530,16 @@ export component Dashboard inherits Window {
 
             }
             Label {
-                x: 24px;
+                x: 30px;
                 y: 0px;
-                width: root.pending-action == 1 ? 188px : 246px;
+                width: root.pending-action == 1 ? 214px : 272px;
                 height: 30px;
                 text: root.note;
                 font-size: 12.5px;
                 color: Palette.accent-callout-text;
             }
             Label {
-                x: root.pending-action == 1 ? 214px : 272px;
+                x: root.pending-action == 1 ? 250px : 312px;
                 y: 0px;
                 width: 36px;
                 height: 30px;
@@ -1339,13 +1550,13 @@ export component Dashboard inherits Window {
                 color: Palette.accent-bright;
             }
             if root.pending-action == 1 : ActionButton {
-                x: 256px;
+                x: 290px;
                 y: 4px;
                 width: 58px;
-                height: 22px;
+                height: 24px;
                 font-size: 12px;
                 plain: true;
-                hover-bg: #273e59;
+                hover-bg: Palette.accent-callout-hover;
                 text-color: Palette.accent-callout-text;
                 caption: "Cancel";
                 tapped => { root.cancel-start(); }
@@ -1362,17 +1573,17 @@ export component Dashboard inherits Window {
             }
         }
         if !root.busy && !root.unavailable && root.has-note-alert : Rectangle {
-            x: 27px;
+            x: 8px;
             y: root.notice-y;
-            width: 320px;
+            width: 360px;
             height: 32px;
-            border-radius: 6px;
+            border-radius: 10px;
             background: Palette.accent-callout;
             border-width: 1px;
             border-color: Palette.accent-callout-border;
             Label {
-                x: 10px;
-                width: root.ready ? 300px : 234px;
+                x: 16px;
+                width: root.ready ? 328px : 262px;
                 height: 32px;
                 wrap: word-wrap;
                 text: root.note;
@@ -1380,7 +1591,7 @@ export component Dashboard inherits Window {
                 color: Palette.accent-callout-text;
             }
             if !root.ready : ActionButton {
-                x: 250px;
+                x: 286px;
                 y: 4px;
                 width: 62px;
                 height: 24px;
@@ -1390,26 +1601,26 @@ export component Dashboard inherits Window {
             }
         }
         if !root.busy && !root.admin && !root.sharing && !root.unavailable && !root.has-note-alert : Rectangle {
-            x: 27px;
+            x: 8px;
             y: root.notice-y;
-            width: 320px;
+            width: 360px;
             height: 32px;
-            border-radius: 6px;
+            border-radius: 10px;
             background: Palette.accent-admin-callout;
             border-width: 1px;
             border-color: Palette.accent-admin-border;
             Label {
-                x: 10px;
-                width: 222px;
+                x: 16px;
+                width: 248px;
                 height: 32px;
                 text: "Admin needed to start sharing";
                 font-size: 12.5px;
                 color: Palette.accent-admin-text;
             }
             ActionButton {
-                x: 240px;
+                x: 272px;
                 y: 4px;
-                width: 72px;
+                width: 76px;
                 height: 24px;
                 font-size: 12.5px;
                 primary: true;
@@ -1418,24 +1629,24 @@ export component Dashboard inherits Window {
             }
         }
         if !root.busy && root.unavailable : Rectangle {
-            x: 27px;
+            x: 8px;
             y: root.notice-y;
-            width: 320px;
+            width: 360px;
             height: 32px;
-            border-radius: 6px;
+            border-radius: 10px;
             background: Palette.danger-bg;
             border-width: 1px;
             border-color: Palette.danger-border;
             Label {
-                x: 10px;
-                width: root.offer-router ? 156px : 212px;
+                x: 16px;
+                width: root.offer-router ? 180px : 240px;
                 height: 32px;
                 text: root.custom ? "HotSoul router needs Npcap" : "Windows ICS restricted";
                 font-size: 12.5px;
                 color: Palette.danger-callout-text;
             }
             ActionButton {
-                x: root.offer-router ? 166px : 228px;
+                x: root.offer-router ? 202px : 264px;
                 y: 4px;
                 width: root.offer-router ? 146px : 84px;
                 height: 24px;
@@ -1457,33 +1668,39 @@ export component Dashboard inherits Window {
             }
         }
 
-        // Recessed dual-trace Traffic Module
+        // Traffic card, matching the hotspot card's surface, radius and elevation.
         Rectangle {
-            x: 27px;
+            x: 8px;
             y: root.graph-top;
-            width: 320px;
+            width: 360px;
             height: root.graph-bottom - self.y;
-            border-radius: 8px;
-            background: Palette.well;
+            border-radius: 16px;
+            background: Palette.card;
+            border-width: 1px;
+            border-color: Palette.line;
+            drop-shadow-blur: 26px;
+            drop-shadow-offset-y: 10px;
+            drop-shadow-color: Palette.shadow-card;
             Hint {
-                x: 10px;
+                x: 16px;
                 y: 8px;
-                width: root.sharing && root.direct ? 151px : 197px;
+                width: root.sharing && root.direct ? 176px : 248px;
                 height: 20px;
                 font-size: 12px;
+                font-weight: 500;
                 color: Palette.text-secondary;
                 text: root.sharing && root.direct && root.hotspot-graph
                     ? (root.hotspot-data ? "Hotspot traffic" : "Hotspot unavailable")
                     : "PC traffic · " + root.adapter;
             }
             if root.sharing && root.direct : ActionButton {
-                x: 164px;
+                x: 198px;
                 y: 8px;
                 width: 68px;
                 height: 20px;
                 font-size: 12px;
                 plain: true;
-                hover-bg: Palette.hover;
+                hover-bg: Palette.control-bg;
                 text-color: Palette.accent-bright;
                 caption: root.hotspot-graph ? "Show PC" : "Hotspot";
                 tapped => {
@@ -1492,42 +1709,42 @@ export component Dashboard inherits Window {
                 }
             }
             ActionButton {
-                x: 241px; y: 6px; width: 72px; height: 24px;
+                x: 272px; y: 6px; width: 72px; height: 24px;
                 plain: true; font-size: 12px; text-color: Palette.accent-soft;
                 caption: root.range-minutes + " min";
                 tapped => {root.range-minutes = root.range-minutes == 1 ? 5 : root.range-minutes == 5 ? 15 : 1;}
             }
             Rectangle {
-                x: 1px; y: 32px; width: 318px; height: root.plot-height;
+                x: 16px; y: 32px; width: 328px; height: root.plot-height;
                 clip: true;
                 Image {
                     width: 323.3px; height: parent.height;
-                    x: -5.3px * root.scroll;
+                    x: 2.35px - 5.3px * root.scroll;
                     source: root.plot;
                     image-fit: fill;
                 }
                 probe := TouchArea {
                     mouse-cursor: crosshair;
-                    private property <int> index: clamp(round(self.mouse-x / 5.3px), 0, 60);
+                    private property <int> index: clamp(round((self.mouse-x - 2.35px) / 5.3px), 0, 60);
                     if self.has-hover : Rectangle {
-                        x: probe.index * 5.3px;
+                        x: 2.35px + probe.index * 5.3px;
                         width: 1px;
                         background: Palette.accent-soft;
                     }
                 }
             }
             if !probe.has-hover && root.peak != "" && root.peak != "—" : Rectangle {
-                x: 229px; y: 32px; width: 86px; height: 16px; background: Palette.well;
+                x: 258px; y: 32px; width: 86px; height: 16px; background: Palette.card;
             }
             if !probe.has-hover && root.peak != "" && root.peak != "—" : Hint {
-                x: 227px; y: 32px; width: 84px; height: 16px;
+                x: 256px; y: 32px; width: 84px; height: 16px;
                 horizontal-alignment: right; font-size: 11px;
                 text: root.peak;
                 color: Palette.text-secondary;
             }
             if probe.has-hover : Rectangle {
-                x: 4px; y: 7px; width: 312px; height: 22px;
-                background: Palette.well;
+                x: 16px; y: 7px; width: 328px; height: 22px;
+                background: Palette.card;
                 Mono {
                     horizontal-alignment: center;
                     text: root.sample-tick >= 0 ? root.inspect(probe.index) : "";
@@ -1537,9 +1754,9 @@ export component Dashboard inherits Window {
             }
         }
         HorizontalLayout {
-            x: 27px;
-            y: 324px + root.extra;
-            width: 320px;
+            x: 24px;
+            y: 360px + root.extra;
+            width: 328px;
             height: 50px;
             spacing: 22px;
             Meter {
@@ -1554,14 +1771,14 @@ export component Dashboard inherits Window {
             }
         }
 
-        Rule { x: 28px; y: 392px + root.extra; width: 318px; }
+        Rule { x: 24px; y: 413px + root.extra; width: 328px; }
 
         // 3 Informative Navigation Rows
         VerticalLayout {
-            x: 19px;
-            y: 406px + root.extra;
-            width: 336px;
-            spacing: 6px;
+            x: 8px;
+            y: 420px + root.extra;
+            width: 360px;
+            spacing: 3px;
             MenuRow {
                 caption: "Devices";
                 detail: root.session;
@@ -1591,8 +1808,8 @@ export component Dashboard inherits Window {
         }
         // Single gliding active sidebar indicator, kept in step with panel switches
         Rectangle {
-            x: 19px;
-            y: root.extra + (root.page == 2 ? 480px : root.page == 3 ? 540px : 420px);
+            x: 10px;
+            y: root.extra + (root.page == 2 ? 491px : root.page == 3 ? 548px : 434px);
             width: 3px;
             height: 26px;
             border-radius: 2px;
@@ -1635,9 +1852,9 @@ export component Dashboard inherits Window {
                 width: 296px;
                 height: 30px;
                 font-size: 22px;
-                font-weight: 600;
+                font-weight: 650;
                 color: Palette.text-primary;
-                text: root.content == 1 ? "Devices" : root.content == 2 ? "Hotspot settings" : root.content == 4 ? "Join with QR" : "Network";
+                text: root.content == 1 ? "Devices" : root.content == 2 ? "Hotspot settings" : "Network";
             }
             ActionButton {
                 x: 306px;
@@ -1682,7 +1899,7 @@ export component Dashboard inherits Window {
                     y: 102px;
                     width: 336px;
                     height: parent.height - 405px;
-                    border-radius: 8px;
+                    border-radius: 12px;
                     background: Palette.well;
                     border-width: 1px;
                     border-color: Palette.line;
@@ -1764,7 +1981,7 @@ export component Dashboard inherits Window {
                     y: parent.height - 277px;
                     width: 336px;
                     height: 140px;
-                    border-radius: 8px;
+                    border-radius: 12px;
                     background: Palette.surface;
                     border-width: 1px;
                     border-color: Palette.line;
@@ -1785,7 +2002,7 @@ export component Dashboard inherits Window {
                     y: parent.height - 277px;
                     width: 336px;
                     height: 140px;
-                    border-radius: 8px;
+                    border-radius: 12px;
                     background: Palette.surface;
                     border-width: 1px;
                     border-color: Palette.border;
@@ -1832,7 +2049,7 @@ export component Dashboard inherits Window {
                             Hint { x: 12px; y: 62px; height: 18px; font-size: 12px; text: "Access · changes apply immediately"; }
                             Rectangle {
                                 x: 12px; y: 86px; width: 312px; height: 34px;
-                                border-radius: 6px; background: Palette.well;
+                                border-radius: 10px; background: Palette.well;
                                 border-width: 1px; border-color: Palette.line;
                                 for access[i] in ["Internet only", "Corporate", "Blocked"] : SegButton {
                                     x: 2px + i * 102.66px; y: 2px; width: 102.66px; height: 30px;
@@ -1853,7 +2070,7 @@ export component Dashboard inherits Window {
                             y: 94px;
                             width: 312px;
                             height: 32px;
-                            border-radius: 6px;
+                            border-radius: 10px;
                             background: Palette.well;
                             border-width: 1px;
                             border-color: Palette.line;
@@ -1874,7 +2091,7 @@ export component Dashboard inherits Window {
                         }
                     }
                     if root.editing == device.mac && root.editing != "" : Rectangle {
-                        width: 336px; height: 140px; border-radius: 8px;
+                        width: 336px; height: 140px; border-radius: 12px;
                         background: Palette.surface;
                         Hint { x: 12px; y: 12px; width: 312px; height: 20px;
                             color: root.name-error ? Palette.danger-text : Palette.text-secondary;
@@ -1946,7 +2163,7 @@ export component Dashboard inherits Window {
                 if root.saved-open : Rectangle {
                     x: 0px; y: 100px; width: 336px; height: parent.height - 150px;
                     background: Palette.drawer;
-                    border-radius: 8px; border-width: 1px; border-color: Palette.border;
+                    border-radius: 12px; border-width: 1px; border-color: Palette.border;
                     Label { x: 12px; y: 12px; width: 250px; height: 22px; text: "Saved offline devices"; font-weight: 600; }
                     ActionButton {
                         x: 274px; y: 8px; width: 50px; height: 30px; plain: true; font-size: 11px;
@@ -1962,7 +2179,7 @@ export component Dashboard inherits Window {
                         content-width: self.width;
                         for saved[i] in root.saved-devices : Rectangle {
                             x: 4px; y: i * 56px; width: 320px; height: 52px;
-                            border-radius: 6px; background: Palette.well;
+                            border-radius: 10px; background: Palette.well;
                             border-width: 1px; border-color: Palette.line;
                             Mono { x: 10px; y: 7px; width: 210px; height: 18px; text: saved.mac; font-size: 12px; }
                             Hint { x: 10px; y: 25px; width: 214px; height: 18px; font-size: 11.5px; text: saved.label; overflow: elide; }
@@ -2025,7 +2242,7 @@ export component Dashboard inherits Window {
                     y: 274px;
                     width: 336px;
                     height: 36px;
-                    border-radius: 7px;
+                    border-radius: 10px;
                     background: Palette.well;
                     border-width: 1px;
                     border-color: Palette.line;
@@ -2037,7 +2254,7 @@ export component Dashboard inherits Window {
                         y: 3px;
                         width: 164px;
                         height: 30px;
-                        border-radius: 5px;
+                        border-radius: 7px;
                         background: Palette.accent-fill;
                         animate x { duration: Palette.reduced ? 0ms : 130ms; easing: cubic-bezier(0.22, 1, 0.36, 1); }
                     }
@@ -2067,7 +2284,7 @@ export component Dashboard inherits Window {
                     y: 360px;
                     width: 336px;
                     height: 36px;
-                    border-radius: 7px;
+                    border-radius: 10px;
                     background: Palette.well;
                     border-width: 1px;
                     border-color: Palette.line;
@@ -2079,7 +2296,7 @@ export component Dashboard inherits Window {
                         y: 3px;
                         width: root.edit-mobile ? 108px : 80px;
                         height: 30px;
-                        border-radius: 5px;
+                        border-radius: 7px;
                         background: Palette.accent-fill;
                         animate x, width { duration: Palette.reduced ? 0ms : 130ms; easing: cubic-bezier(0.22, 1, 0.36, 1); }
                     }
@@ -2176,11 +2393,11 @@ export component Dashboard inherits Window {
 
                 Rectangle {
                     y: 72px; width: 336px; height: 36px;
-                    background: Palette.well; border-radius: 7px; border-width: 1px; border-color: Palette.line;
+                    background: Palette.well; border-radius: 10px; border-width: 1px; border-color: Palette.line;
                     Rectangle {
                         x: 3px + (root.network-settings ? 222px : root.diagnostics ? 110px : 0px);
                         y: 3px; width: root.diagnostics ? 110px : 108px; height: 30px;
-                        border-radius: 5px; background: Palette.accent-fill;
+                        border-radius: 7px; background: Palette.accent-fill;
                         animate x { duration: Palette.reduced ? 0ms : 130ms; easing: cubic-bezier(0.22, 1, 0.36, 1); }
                     }
                     SegButton { x: 3px; y: 3px; width: 108px; height: 30px; caption: "Overview"; track-pill: true;
@@ -2206,28 +2423,29 @@ export component Dashboard inherits Window {
                     }
                     Label { x: 0px; y: 0px; height: 22px; text: root.corporate ? "Corporate NAT status" : "Connection details"; font-weight: 600; }
                     if root.corporate : Rectangle {
-                        y: 36px; width: 336px; height: 236px; background: Palette.well; border-radius: 8px;
-                        NetworkRow { y: 2px; caption: "Router"; value: root.corp-running ? "Running" : "Inactive"; accent: root.corp-running; }
-                        NetworkRow { y: 24px; caption: "Upstream"; value: root.missing ? "Offline" : root.display-source; }
-                        NetworkRow { y: 46px; caption: "Corporate DNS"; value: root.corp-dns-status; }
-                        NetworkRow { y: 68px; caption: "Domain discovery"; value: root.corp-discovery-status; }
-                        NetworkRow { y: 90px; caption: "Domain controllers"; value: root.corp-dc-status; }
-                        NetworkRow { y: 112px; caption: "Windows filters"; value: root.corp-enforced ? "Installed" : "Inactive"; accent: root.corp-enforced; }
-                        NetworkRow { y: 134px; caption: "Saved rules"; value: root.corp-rules-rejected ? "Rejected" : "Valid"; accent: root.corp-rules-rejected; }
-                        NetworkRow { y: 156px; caption: "Upstream route"; value: root.corp-route-warning ? "Overlap warning" : root.corp-running ? "Pinned" : "Inactive"; accent: root.corp-route-warning; }
-                        NetworkRow { y: 178px; caption: "DNS isolation"; value: root.corp-running ? "Unverified" : "Inactive"; }
-                        NetworkRow { y: 200px; caption: "IPv6 protection"; value: root.corp-running ? "Unverified" : "Inactive"; }
+                        y: 32px; width: 336px; height: 242px; background: Palette.well; border-radius: 12px;
+                        NetworkRow { y: 4px; height: 20px; caption: "Router"; value: root.corp-running ? "Running" : "Inactive"; accent: root.corp-running; }
+                        NetworkRow { y: 24px; height: 20px; caption: "Upstream"; value: root.missing ? "Offline" : root.display-source; }
+                        NetworkRow { y: 44px; height: 20px; caption: "Corporate DNS"; value: root.corp-dns-status; }
+                        NetworkRow { y: 64px; height: 20px; caption: "Domain discovery"; value: root.corp-discovery-status; }
+                        NetworkRow { y: 84px; height: 20px; caption: "Domain controllers"; value: root.corp-dc-status; }
+                        NetworkRow { y: 104px; height: 20px; caption: "Windows filters"; value: root.corp-enforced ? "Installed" : "Inactive"; accent: root.corp-enforced; }
+                        NetworkRow { y: 124px; height: 20px; caption: "Saved rules"; value: root.corp-rules-rejected ? "Rejected" : "Valid"; accent: root.corp-rules-rejected; }
+                        NetworkRow { y: 144px; height: 20px; caption: "Upstream route"; value: root.corp-route-warning ? "Overlap warning" : root.corp-running ? "Pinned" : "Inactive"; accent: root.corp-route-warning; }
+                        NetworkRow { y: 164px; height: 20px; caption: "DNS isolation"; value: root.corp-running ? "Unverified" : "Inactive"; }
+                        NetworkRow { y: 184px; height: 20px; caption: "IPv6 protection"; value: root.corp-running ? "Unverified" : "Inactive"; }
+                        Rule { x: 12px; y: 205px; width: 312px; }
                         Hint {
-                            x: 12px; y: 224px; width: 312px; height: 14px; font-size: 10.5px;
+                            x: 12px; y: 209px; width: 312px; height: 15px; font-size: 10.5px;
                             text: "Corporate " + root.corp-corporate-count + " · Internet-only " + root.corp-internet-count + " · Blocked " + root.corp-blocked-count;
                         }
                         Hint {
-                            x: 12px; y: 240px; width: 312px; height: 14px; font-size: 10.5px;
+                            x: 12px; y: 225px; width: 312px; height: 15px; font-size: 10.5px;
                             text: "DNS conflicts: " + root.corp-dns-conflicts + " · Subnet overlap: " + root.corp-subnet-overlap;
                         }
                     }
                     if !root.corporate : Rectangle {
-                        y: 36px; width: 336px; height: 232px; background: Palette.well; border-radius: 8px;
+                        y: 36px; width: 336px; height: 232px; background: Palette.well; border-radius: 12px;
                         NetworkRow { y: 8px; caption: "Access"; value: root.admin ? "Administrator" : "Standard"; }
                         NetworkRow { y: 44px; caption: "Source"; value: root.missing ? "Offline" : root.display-source; }
                         NetworkRow { y: 80px; caption: "Windows ICS"; value: root.restricted ? "Restricted by policy" : "No policy restriction"; }
@@ -2288,9 +2506,9 @@ export component Dashboard inherits Window {
                         NetworkRow { y: 70px; caption: "Default gateway"; value: root.profile.gateway; }
                     }
                     Label { x: 0px; y: 162px; width: 216px; height: 22px; text: "Hotspot LAN"; font-weight: 600; }
-                    Pill { x: 232px; y: 162px; width: 104px; caption: root.sharing ? "Hotspot on" : "Hotspot off"; text-color: root.sharing ? Palette.live-text : Palette.text-secondary; fill: root.sharing ? Palette.live-bg : Palette.surface; stroke: root.sharing ? #245c44 : Palette.line; }
+                    Pill { x: 232px; y: 162px; width: 104px; caption: root.sharing ? "Hotspot on" : "Hotspot off"; text-color: root.sharing ? Palette.live-text : Palette.text-secondary; fill: root.sharing ? Palette.live-bg : Palette.surface; stroke: root.sharing ? Palette.live-border : Palette.line; }
                     Rectangle {
-                        y: 196px; width: 336px; height: 172px; background: Palette.well; border-color: Palette.line; border-width: 1px; border-radius: 8px;
+                        y: 196px; width: 336px; height: 172px; background: Palette.well; border-color: Palette.line; border-width: 1px; border-radius: 12px;
                         NetworkRow { y: 6px; caption: "Gateway IPv4"; value: root.lan-address; accent: root.lan-address != ""; }
                         NetworkRow { y: 38px; caption: "Network"; value: root.lan-network; }
                         NetworkRow { y: 70px; caption: "Subnet mask"; value: root.lan-mask; }
@@ -2304,7 +2522,7 @@ export component Dashboard inherits Window {
                     Hint { x: 0px; y: 52px; height: 21px; text: root.sharing ? "Sharing from" : "Internet source"; }
                     refresh-button := Rectangle {
                         x: 245px; y: 50px; width: 91px; height: 24px;
-                        border-radius: 5px;
+                        border-radius: 10px;
                         background: refresh-tap.has-hover ? Palette.hover : transparent;
                         border-width: refresh-focus.has-focus ? 1px : 0px;
                         border-color: Palette.accent-line;
@@ -2337,7 +2555,7 @@ export component Dashboard inherits Window {
                     }
                     source-button := Rectangle {
                         x: 0px; y: 80px; width: 336px; height: 56px;
-                        border-radius: 8px; border-width: 1px;
+                        border-radius: 12px; border-width: 1px;
                         border-color: root.picker-open || picker-focus.has-focus ? Palette.accent-line
                             : root.missing ? Palette.danger-border : source-tap.has-hover ? Palette.accent-border : Palette.border;
                         background: root.picker-open ? Palette.accent-callout : source-tap.has-hover ? Palette.surface : Palette.well;
@@ -2403,7 +2621,7 @@ export component Dashboard inherits Window {
                         y: 186px;
                         width: 336px;
                         height: 36px;
-                        border-radius: 7px;
+                        border-radius: 10px;
                         background: Palette.well;
                         border-width: 1px;
                         border-color: Palette.line;
@@ -2416,7 +2634,7 @@ export component Dashboard inherits Window {
                             y: 3px;
                             width: parent.mode == 2 ? 110px : 108px;
                             height: 30px;
-                            border-radius: 5px;
+                            border-radius: 7px;
                             background: Palette.accent-fill;
                             animate x, width { duration: Palette.reduced ? 0ms : 130ms; easing: cubic-bezier(0.22, 1, 0.36, 1); }
                         }
@@ -2515,7 +2733,7 @@ export component Dashboard inherits Window {
                             y: 24px;
                             width: 336px;
                             height: 36px;
-                            border-radius: 7px;
+                            border-radius: 10px;
                             background: Palette.well;
                             border-width: 1px;
                             border-color: Palette.line;
@@ -2527,7 +2745,7 @@ export component Dashboard inherits Window {
                                 y: 3px;
                                 width: 164px;
                                 height: 30px;
-                                border-radius: 5px;
+                                border-radius: 7px;
                                 background: Palette.accent-fill;
                                 animate x { duration: Palette.reduced ? 0ms : 130ms; easing: cubic-bezier(0.22, 1, 0.36, 1); }
                             }
@@ -2808,69 +3026,7 @@ export component Dashboard inherits Window {
                 }
             }
 
-            // Panel 4: Wi-Fi QR code
-            Rectangle {
-                y: root.content == 4 ? 0px : 6px;
-                visible: root.content == 4;
-                width: 336px;
-                height: root.height - 41px;
-                animate y { duration: Palette.reduced ? 0ms : 190ms; easing: cubic-bezier(0.22, 1, 0.36, 1); }
-
-                Rectangle {
-                    x: 0px;
-                    y: 70px + max(0px, (parent.height - 599px) / 2);
-                    width: 336px;
-                    height: 358px;
-                    Hint {
-                        x: 0px;
-                        y: 8px;
-                        width: 336px;
-                        height: 20px;
-                        horizontal-alignment: center;
-                        text: "Scan with your phone camera to connect";
-                    }
-                    Rectangle {
-                        x: 70px;
-                        y: 78px;
-                        width: 196px;
-                        height: 196px;
-                        border-radius: 12px;
-                        background: #ffffff;
-                        Image {
-                            x: 8px;
-                            y: 8px;
-                            width: 180px;
-                            height: 180px;
-                            source: root.qr-image;
-                            image-fit: contain;
-                            image-rendering: pixelated;
-                        }
-                    }
-                    Display {
-                        x: 0px;
-                        y: 304px;
-                        width: 336px;
-                        height: 26px;
-                        horizontal-alignment: center;
-                        font-size: 19px;
-                        font-weight: 600;
-                        color: Palette.text-primary;
-                        text: root.ssid;
-                    }
-                    Hint {
-                        x: 0px;
-                        y: 338px;
-                        width: 336px;
-                        height: 20px;
-                        horizontal-alignment: center;
-                        color: Palette.text-secondary;
-                        text: root.password == "" ? "Open network" : "WPA2 Wi-Fi network";
-                    }
-                }
-            }
-
-            // Shared footer for panels 1, 3 & 4, anchored to the bottom so taller
-            // windows never leave a floating bar or an empty band beneath it.
+            // Footer for the Devices and Network drawers.
             if root.content != 2 : Rectangle {
                 x: 0px;
                 y: parent.height - 97px;
@@ -2886,14 +3042,6 @@ export component Dashboard inherits Window {
                         width: 176px;
                         caption: "Run as administrator";
                         tapped => { if !root.busy { root.elevate(false); } }
-                    }
-                    if root.content == 4 && root.password != "" : ActionButton {
-                        width: 148px;
-                        caption: root.copied ? "✓ Password copied" : "Copy password";
-                        text-color: root.copied ? Palette.live-text : Palette.text-primary;
-                        tapped => {
-                            root.copy-password(root.password);
-                        }
                     }
                     Rectangle { horizontal-stretch: 1; }
                     if root.editing-network : ActionButton {
@@ -2921,13 +3069,13 @@ export component Dashboard inherits Window {
             x: 403px + (1 - root.progress) * 18px; y: 260px;
             width: 336px;
             height: 12px + max(1, root.row-count) * 40px + (root.uplinks.length > 6 ? 38px : 0px);
-            border-radius: 9px;
+            border-radius: 14px;
             border-width: 1px;
-            border-color: Palette.border;
-            background: Palette.surface;
-            drop-shadow-color: #00000090;
-            drop-shadow-blur: 14px;
-            drop-shadow-offset-y: 5px;
+            border-color: Palette.line;
+            background: Palette.card;
+            drop-shadow-color: Palette.shadow-popup;
+            drop-shadow-blur: 18px;
+            drop-shadow-offset-y: 6px;
             TouchArea { }
             if root.uplinks.length == 0 : Hint {
                 text: "Checking adapters…"; x: 16px;
@@ -2968,6 +3116,7 @@ export component Portable inherits Window {
     width: 368px;
     height: 516px;
     background: Palette.base;
+    default-font-family: Palette.body-font;
     default-font-size: 14px;
     in property <bool> supports-sharing;
     in property <bool> active;
@@ -2985,7 +3134,7 @@ export component Portable inherits Window {
     }
 
     Image { x: 20px; y: 22px; width: 21px; height: 21px; source: @image-url("signal.svg"); }
-    Display { x: 52px; y: 14px; height: 36px; font-size: 22px; font-weight: 600; text: "HotSoul"; }
+    Display { x: 52px; y: 14px; height: 36px; font-size: 22px; font-weight: 650; text: "HotSoul"; }
     Pill {
         x: 222px; y: 20px; width: 126px;
         caption: root.busy ? "Working…" : root.active ? "Hotspot on" : root.supports-sharing ? "Hotspot off" : "Wi-Fi QR";
@@ -3036,7 +3185,7 @@ export component Portable inherits Window {
     if root.showing : Rectangle {
         x: 80px; y: 294px; width: 208px; height: 208px;
         background: #ffffff;
-        border-radius: 10px;
+        border-radius: 12px;
         Image {
             x: 4px; y: 4px; width: 200px; height: 200px;
             source: root.code;
@@ -3046,8 +3195,8 @@ export component Portable inherits Window {
     }
     if !root.showing : Rectangle {
         x: 20px; y: 317px; width: 328px; height: 160px;
-        background: Palette.well;
-        border-radius: 8px;
+        background: Palette.card;
+        border-radius: 12px;
         Image { x: 144px; y: 26px; width: 40px; height: 40px; source: @image-url("signal.svg"); }
         Hint {
             x: 24px; y: 76px; width: 280px; height: 58px;

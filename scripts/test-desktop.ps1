@@ -38,7 +38,7 @@ try {
             Invoke-HotSoulCheck '--check'
             Invoke-HotSoulCheck '--portable --check'
             $images = Join-Path $env:LOCALAPPDATA 'HotSoul\Diagnostics'
-            foreach ($image in 'compact', 'expanded', 'dhcp', 'sources', 'warp', 'long-header', 'copied', 'source-offline', 'devices', 'limits', 'router-limits', 'approval', 'light', 'rename', 'inspection', 'diagnostics', 'advanced-closed', 'corporate-settings', 'corporate-settings-error', 'corporate-devices', 'corporate-diagnostics', 'qr', 'portable') {
+            foreach ($image in 'compact', 'compact-live', 'expanded', 'dhcp', 'sources', 'warp', 'long-header', 'copied', 'source-offline', 'devices', 'limits', 'router-limits', 'approval', 'light', 'rename', 'inspection', 'diagnostics', 'advanced-closed', 'corporate-settings', 'corporate-settings-error', 'corporate-devices', 'corporate-diagnostics', 'qr', 'portable') {
                 $file = Get-Item -LiteralPath (Join-Path $images "$image.png")
                 if ($file.Length -eq 0) { throw "Empty screenshot $image" }
             }
