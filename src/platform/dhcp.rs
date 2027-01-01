@@ -566,7 +566,7 @@ impl Server {
             gateway,
         )));
         {
-            let mut router = g.lock().unwrap();
+            let mut router = g.lock().unwrap_or_else(|e| e.into_inner());
             let rules = super::policies::Rules::load(true)?;
             router.require_approval(rules.approval);
             for (mac, (rate, limits)) in rules.entries {
@@ -679,7 +679,7 @@ impl Server {
                         {
                             neighbor_router
                                 .lock()
-                                .unwrap()
+                                .unwrap_or_else(|e| e.into_inner())
                                 .observe_neighbor(mac, client_ip);
                         }
                         break;
@@ -713,7 +713,7 @@ impl Server {
                     let now = Instant::now();
                     if windows_dhcp && now >= next_neighbors {
                         let neighbors = super::direct::Direct::neighbors(index, windows_dhcp);
-                        let mut router = router_state.lock().unwrap();
+                        let mut router = router_state.lock().unwrap_or_else(|e| e.into_inner());
                         for (mac, ip) in neighbors {
                             router.observe_neighbor(mac, ip);
                         }
@@ -866,7 +866,7 @@ impl Server {
                         )?;
                         if let Some(f) = log.as_mut() {
                             use std::io::Write;
-                            let router = router_state.lock().unwrap();
+                            let router = router_state.lock().unwrap_or_else(|e| e.into_inner());
                             let snapshot = (
                                 router.stats,
                                 router.clients().count(),
@@ -902,7 +902,7 @@ impl Server {
                             after_check + Duration::from_secs(3)
                         };
                     }
-                    let mut router = router_state.lock().unwrap();
+                    let mut router = router_state.lock().unwrap_or_else(|e| e.into_inner());
                     router.recycle(&mut packets);
                     let batch_now = Instant::now();
                     let mut count = 0;
@@ -930,7 +930,10 @@ impl Server {
             };
             if let Err(e) = work() {
                 if is_corporate {
-                    router_state.lock().unwrap().fail_closed_corporate();
+                    router_state
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .fail_closed_corporate();
                 }
                 let _ = tx.send(Err(e.to_string()));
             }
@@ -953,7 +956,7 @@ impl Server {
             route_warning,
             _corporate_guard: corporate_guard,
         };
-        server.status.recv_timeout(Duration::from_secs(5))??;
+        server.status.recv_timeout(Duration::from_secs(8))??;
         Ok((server, initial_name))
     }
     pub fn stats(&self) -> hotsoul_core::gateway::Stats {
@@ -990,7 +993,11 @@ impl Server {
         self.run.load(Ordering::Acquire)
     }
     pub fn update_endpoints(&self, ips: Vec<Ipv4Addr>) {
-        let missing = self.g.lock().unwrap().update_endpoints(ips);
+        let missing = self
+            .g
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .update_endpoints(ips);
         if let Some(tx) = &self.neighbor_tx {
             for ip in missing {
                 let _ = tx.send(ip);
@@ -998,7 +1005,7 @@ impl Server {
         }
     }
     pub fn devices(&self) -> Vec<Device> {
-        let router = self.g.lock().unwrap();
+        let router = self.g.lock().unwrap_or_else(|e| e.into_inner());
         router
             .client_info()
             .map(|(m, ip, rate, name, rx_bps, tx_bps, access)| {
@@ -1010,7 +1017,7 @@ impl Server {
                 } else {
                     String::new()
                 };
-                let ([up, down], limits, paused) = router.usage(ip).unwrap();
+                let ([up, down], limits, paused) = router.usage(ip).unwrap_or_default();
                 Device {
                     usage: format!(
                         "{}\u{2193} {:.1} MB   \u{2191} {:.1} MB",
@@ -1041,16 +1048,26 @@ impl Server {
     pub fn corporate_running(&self) -> bool {
         self.corporate_domain.is_some()
             && self.running()
-            && self.g.lock().unwrap().corporate_configured()
+            && self
+                .g
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .corporate_configured()
     }
     pub fn corporate_enforced(&self) -> bool {
         self.corporate_running() && self._corporate_guard.is_some()
     }
     pub fn warp_status(&self) -> Option<bool> {
-        self.g.lock().unwrap().warp_status()
+        self.g
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .warp_status()
     }
     pub fn corporate_counts(&self) -> (usize, usize, usize) {
-        self.g.lock().unwrap().corporate_counts()
+        self.g
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .corporate_counts()
     }
     pub fn route_warning(&self) -> bool {
         self.route_warning.load(Ordering::Acquire)
@@ -1059,7 +1076,7 @@ impl Server {
     /// active lease is never altered behind the administrator's back.
     pub fn forget_device(&self, mac: &str) -> Result<()> {
         let id = super::policies::mac(mac).ok_or("Invalid MAC.")?;
-        let mut g = self.g.lock().unwrap();
+        let mut g = self.g.lock().unwrap_or_else(|e| e.into_inner());
         if g.clients().any(|(m, _, _)| m == id) {
             return Err("Device is online. Change its access instead.".into());
         }
@@ -1079,7 +1096,7 @@ impl Server {
             .ok_or("Corporate access requires Corporate NAT.")?;
         let mut rate_rules = super::policies::Rules::load(true)?;
         let mut corp_rules = super::policies::CorporateRules::load(domain)?;
-        let mut g = self.g.lock().unwrap();
+        let mut g = self.g.lock().unwrap_or_else(|e| e.into_inner());
         if access == 1 && !g.corporate_configured() {
             return Err("Corporate configuration is not active.".into());
         }
@@ -1164,7 +1181,7 @@ impl Server {
             .corporate_domain
             .as_deref()
             .ok_or("Corporate access requires Corporate NAT.")?;
-        let mut g = self.g.lock().unwrap();
+        let mut g = self.g.lock().unwrap_or_else(|e| e.into_inner());
         let removed = g.forget_offline_access();
         let online: HashSet<_> = g.clients().map(|(mac, _, _)| mac).collect();
         // A corrupted permission file cannot grant access; clearing offline
@@ -1198,7 +1215,7 @@ impl Server {
         let current = self
             .g
             .lock()
-            .unwrap()
+            .unwrap_or_else(|e| e.into_inner())
             .clients()
             .find(|(m, i, _)| *m == id && *i == addr)
             .ok_or("Lease changed. Refresh devices.")?
@@ -1211,7 +1228,7 @@ impl Server {
         let (rate, caps) = resolve_policy(current, rate, limits, saved_limits)?;
         saved.entries.insert(id, (rate, caps));
         saved.save(true)?;
-        let mut g = self.g.lock().unwrap();
+        let mut g = self.g.lock().unwrap_or_else(|e| e.into_inner());
         g.restore(id, rate, caps);
         // The disk write may outlive an address renewal. Keep the rule on
         // this MAC, never on a replacement client using its former address.

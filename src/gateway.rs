@@ -792,6 +792,14 @@ impl Gateway {
         for (_, stream) in self.tcp.drain() {
             self.set.remove(stream.handle);
         }
+        let pool = &mut self.link.pool;
+        self.frames.retain_mut(|b| {
+            let drop_frame = b.len() >= 34 && b[12..14] == [8, 0];
+            if drop_frame && pool.len() < MAX_POOL {
+                pool.push(std::mem::take(b));
+            }
+            !drop_frame
+        });
     }
     fn remove_flow(&mut self, key: &Flow) {
         self.udp.remove(key);
